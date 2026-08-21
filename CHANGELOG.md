@@ -105,6 +105,51 @@ reviewing again after fixing rather than only before.
 - **A malformed `:camera` raised a `FunctionClauseError`** where every other
   invalid option in the module returns an error tuple.
 
+### Fixed — third review pass
+
+Two of these were introduced by the second fix round, in the two subsystems it
+was rewriting. The pattern is now confirmed three times over.
+
+- **The retained output kept the *start*, not the tail.** The accumulator is
+  newest-first, so flattening it without reversing gave the output in reverse
+  block order, and taking a suffix of that kept the oldest bytes — discarding
+  the converter's actual complaint, which is the only reason the output is
+  attached to an error at all. The trimmed value also froze on the first
+  retained region and was never refreshed. The comment above it claimed the
+  opposite.
+- **A failed promotion left an asset from two different runs.** Files were
+  renamed one at a time with no rollback, so a failure part way through left
+  some of this run's output and some of the last one's at the destination —
+  reported as an error, and indistinguishable on disk from a good result.
+  Destinations are now checked before anything moves, and anything already
+  moved is put back.
+- **`File.ls!` raised out of `convert/3`**, whose whole contract is an error
+  tuple.
+- **The mailbox fix covered only the case that cannot happen.** A port links to
+  its owner, so a caller that traps exits — a GenServer or an Oban worker, the
+  stated motivation — receives `{:EXIT, port, :normal}` after an ordinary
+  *successful* run. Draining happened only on the timeout path, and the test
+  used a non-trapping process, so it passed vacuously.
+- **`div(timeout, 1000)` reported "exceeded 0s"** for any sub-second budget.
+- **A malformed `:camera` still raised**, just with a different exception than
+  before, while the comment above it said it must not raise at all. It now
+  returns an error tuple like every other invalid option.
+- **One stray `"` poisoned the whole JSON scan**, because string state was
+  carried across the entire output. JSON forbids a raw newline inside a
+  string, so a newline now ends that state.
+- **A fixed cap of twenty candidates could step past the payload** — thirty
+  steps of an ASCII progress bar are thirty small candidates. Bounded by
+  cumulative bytes instead.
+- **`add_chunk/2` was quadratic in chunk count** (`IO.iodata_length/1` per
+  chunk); it carries a running size now.
+- `timeout: :infinity` raised an `ArithmeticError`.
+- Added `sweep_staging/1`, because `try/after` does **not** run when the
+  calling process is killed — the comment claiming it did was wrong, and the
+  leftover is a hidden directory inside the caller's own output directory.
+- Corrected the module documentation, which still described the first fix
+  round's renamed-sibling mechanism, and now states plainly that `convert/3`
+  replaces the destination and does not remove an earlier run's other outputs.
+
 ### Changed
 
 - `Camera.from_bounds/2` returns `{:ok, camera}` rather than a bare camera,

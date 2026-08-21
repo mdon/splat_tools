@@ -29,12 +29,21 @@ defmodule SplatTools.Transform do
   running, holding its CPU and its output file. A port exposes the OS pid, so
   a timeout can actually signal the process.
 
-  And output is written to a uniquely named temporary file next to the
-  destination and renamed on success. A zero exit status is not evidence that
-  this invocation produced anything: given an argument it treats as a flag,
-  the tool prints something, exits zero, and never reads its input — and a
-  stale file left at the destination by an earlier run would otherwise be
-  accepted as a fresh result.
+  And output is written into a temporary *directory* beside the destination and
+  moved into place on success. A zero exit status is not evidence that this
+  invocation produced anything: given an argument it treats as a flag, the tool
+  prints something, exits zero, and never reads its input — and a stale file
+  left at the destination by an earlier run would otherwise be accepted as a
+  fresh result.
+
+  A directory rather than a renamed file because the converter picks its format
+  from the *whole* filename: `.compressed.ply` is not `.ply`, and `meta.json`
+  is a third format that writes `.webp` files beside itself. Renaming to stage
+  changes the name, which silently changes the format.
+
+  Note that `convert/3` replaces whatever is at the destination. Files an
+  earlier run wrote under *other* names are not removed — converting to
+  `meta.json` twice with different settings can leave an orphan from the first.
   """
 
   alias SplatTools.Error
@@ -45,6 +54,9 @@ defmodule SplatTools.Transform do
   # with full spherical harmonics spends most of its time in k-means. The
   # default is generous because being killed at 95% is worse than waiting.
   @default_timeout :timer.minutes(45)
+
+  # Named so leftovers can be recognised and swept — see `sweep_staging/1`.
+  @staging_prefix ".splat_tools-"
 
   @doc """
   The executable this module runs.
@@ -91,9 +103,10 @@ defmodule SplatTools.Transform do
   `.sog` is the web delivery format — roughly 45× smaller than the source PLY
   on a real capture, and readable by browser viewers.
 
-  The output is written to a temporary file beside the destination and renamed
-  into place, so a failure never leaves a partial file at `output` and never
-  passes off an earlier run's file as this one's work.
+  The output is staged in a temporary directory beside the destination and
+  moved into place only once it is complete, so a failure never leaves a
+  partial file at `output` and never passes off an earlier run's file as this
+  one's work. An existing file at `output` is replaced.
 
   ## Options
 
@@ -174,10 +187,39 @@ defmodule SplatTools.Transform do
         promote(staging, destination, output, args)
       end
     after
-      # `after` rather than a check on the result: a caller killed mid-run
-      # would otherwise leave the directory behind, and since every attempt
-      # picks a fresh name they would accumulate with nothing to collect them.
+      # `after` rather than a check on the result, so an ordinary failure or a
+      # raise cleans up. It does **not** run when the calling process is
+      # killed outright — nothing does — so a `kill` mid-conversion leaves the
+      # directory behind. That is what `sweep_staging/1` is for.
       File.rm_rf(staging)
+    end
+  end
+
+  @doc """
+  Removes staging directories left behind in `directory`.
+
+  Output is staged through a hidden directory that is deleted when the
+  conversion ends, however it ends — except when the calling process is
+  killed outright, because no cleanup runs then. Those leftovers accumulate
+  with nothing to collect them, so call this at startup, or on a schedule, for
+  any directory conversions write into.
+
+  Returns the number of directories removed.
+
+      SplatTools.Transform.sweep_staging("priv/static/scans")
+  """
+  @spec sweep_staging(Path.t()) :: non_neg_integer()
+  def sweep_staging(directory) do
+    case File.ls(directory) do
+      {:ok, names} ->
+        names
+        |> Enum.filter(&String.starts_with?(&1, @staging_prefix))
+        |> Enum.count(fn name ->
+          match?({:ok, _}, File.rm_rf(Path.join(directory, name)))
+        end)
+
+      {:error, _reason} ->
+        0
     end
   end
 
@@ -185,7 +227,10 @@ defmodule SplatTools.Transform do
   # two releases converting into the same directory draw from the same small
   # range and pick the same numbers.
   defp staging_dir(destination) do
-    Path.join(destination, ".splat_tools-#{:os.getpid()}-#{System.unique_integer([:positive])}")
+    Path.join(
+      destination,
+      "#{@staging_prefix}#{:os.getpid()}-#{System.unique_integer([:positive])}"
+    )
   end
 
   defp prepare_staging(staging, args) do
@@ -205,23 +250,75 @@ defmodule SplatTools.Transform do
   # Everything the tool wrote is moved, not just the named output: a
   # `meta.json` conversion also emits `.webp` files beside it, and leaving
   # those in the staging directory would delete them with it.
+  #
+  # Every destination is checked before anything moves, and anything already
+  # moved is put back if a later rename fails. Renaming straight through is
+  # worse than it looks: a failure half way leaves the destination holding
+  # some files from this run and some from the last one — an asset that is
+  # internally inconsistent, reported as an error, and indistinguishable from
+  # a good one on disk.
   defp promote(staging, destination, output, args) do
-    staging
-    |> File.ls!()
-    |> Enum.reduce_while(:ok, fn name, :ok ->
-      case File.rename(Path.join(staging, name), Path.join(destination, name)) do
-        :ok -> {:cont, :ok}
-        {:error, reason} -> {:halt, {:error, reason}}
-      end
-    end)
-    |> case do
-      :ok ->
-        {:ok, output}
+    with {:ok, names} <- list_staged(staging, args),
+         :ok <- check_destinations(names, destination, args) do
+      move_all(names, staging, destination, output, args)
+    end
+  end
+
+  defp list_staged(staging, args) do
+    case File.ls(staging) do
+      {:ok, names} ->
+        {:ok, names}
 
       {:error, reason} ->
         {:error,
          Error.new(:bad_output,
-           detail: "could not move the converted file into place: #{:file.format_error(reason)}",
+           detail: "could not read the staging directory: #{:file.format_error(reason)}",
+           command: command_line(args)
+         )}
+    end
+  end
+
+  # A destination that is a directory, or that cannot be replaced, is the
+  # realistic way a rename fails — and it is knowable before anything moves.
+  defp check_destinations(names, destination, args) do
+    Enum.reduce_while(names, :ok, fn name, :ok ->
+      path = Path.join(destination, name)
+
+      case File.lstat(path) do
+        {:ok, %{type: :directory}} ->
+          {:halt,
+           {:error,
+            Error.new(:bad_output,
+              detail: "cannot write #{path}: a directory already exists there",
+              command: command_line(args)
+            )}}
+
+        _absent_or_replaceable ->
+          {:cont, :ok}
+      end
+    end)
+  end
+
+  defp move_all(names, staging, destination, output, args) do
+    Enum.reduce_while(names, {:ok, []}, fn name, {:ok, moved} ->
+      from = Path.join(staging, name)
+      to = Path.join(destination, name)
+
+      case File.rename(from, to) do
+        :ok -> {:cont, {:ok, [{from, to} | moved]}}
+        {:error, reason} -> {:halt, {:error, reason, moved}}
+      end
+    end)
+    |> case do
+      {:ok, _moved} ->
+        {:ok, output}
+
+      {:error, reason, moved} ->
+        Enum.each(moved, fn {from, to} -> File.rename(to, from) end)
+
+        {:error,
+         Error.new(:bad_output,
+           detail: "could not move the converted files into place: #{:file.format_error(reason)}",
            command: command_line(args)
          )}
     end
@@ -293,14 +390,15 @@ defmodule SplatTools.Transform do
          :ok <- check_path(output, "output"),
          :ok <- check_webp(output),
          {:ok, resolution} <- validate_resolution(Keyword.get(opts, :resolution, {1024, 576})) do
-      staged(
-        output,
-        fn temp ->
-          [input, temp, "--resolution", resolution] ++
-            filter_args(opts) ++ camera_args(Keyword.get(opts, :camera))
-        end,
-        opts
-      )
+      with {:ok, camera} <- camera_args(Keyword.get(opts, :camera)) do
+        staged(output, preview_args(input, resolution, camera, opts), opts)
+      end
+    end
+  end
+
+  defp preview_args(input, resolution, camera, opts) do
+    fn temp ->
+      [input, temp, "--resolution", resolution] ++ filter_args(opts) ++ camera
     end
   end
 
@@ -332,22 +430,27 @@ defmodule SplatTools.Transform do
   # The field of view matters as much as the position: the camera is placed at
   # the distance that makes the scene fit a particular angle, and the renderer
   # defaults to 60°, so omitting it renders a framing nobody solved for.
-  defp camera_args(nil), do: []
+  defp camera_args(nil), do: {:ok, []}
 
-  defp camera_args(%{position: position, target: target} = camera) do
-    [
-      "--camera-pos",
-      SplatTools.Camera.to_arg(position),
-      "--camera-target",
-      SplatTools.Camera.to_arg(target)
-    ] ++ fov_args(Map.get(camera, :fov))
+  defp camera_args(%{position: {_, _, _} = position, target: {_, _, _} = target} = camera) do
+    {:ok,
+     [
+       "--camera-pos",
+       SplatTools.Camera.to_arg(position),
+       "--camera-target",
+       SplatTools.Camera.to_arg(target)
+     ] ++ fov_args(Map.get(camera, :fov))}
   end
 
-  # Every other invalid option in this module returns {:error, %Error{}}, so a
-  # malformed camera must not be the one that raises.
+  # Every other invalid option in this module returns {:error, %Error{}}, and
+  # this one now does too. Raising a different exception than before is not a
+  # fix — the caller still cannot handle it the way it handles everything else.
   defp camera_args(other) do
-    raise ArgumentError,
-          ":camera must be a map with :position and :target, got #{inspect(other)}"
+    {:error,
+     Error.new(:bad_option,
+       detail:
+         ":camera must have :position and :target as {x, y, z} tuples, got #{inspect(other)}"
+     )}
   end
 
   defp fov_args(fov) when is_number(fov) do
@@ -399,25 +502,38 @@ defmodule SplatTools.Transform do
 
   Returns the decoded value, or `nil` if nothing in the output is JSON.
   """
-  # Largest-first, so the real payload beats an empty `{}` in a debug line —
-  # but bounded, because deeply nested output produces a span per bracket and
-  # attempting to decode all of them is the same quadratic trap in another
-  # shape. The payload is the largest thing that parses; if it is not in the
-  # twenty largest candidates, it is not what this is looking for.
-  @max_json_candidates 20
+  # Largest-first, so the real payload beats an empty `{}` in a debug line.
+  #
+  # Bounded by cumulative bytes rather than a count of candidates. Deeply
+  # nested output produces a span per bracket, and decoding all of them is the
+  # same quadratic trap in another shape — but a fixed count is the wrong
+  # bound: thirty steps of an ASCII progress bar are thirty tiny candidates,
+  # and a limit of twenty would step past the payload behind them. A byte
+  # budget skips cheaply over small fragments and still stops before the work
+  # becomes unbounded.
+  @max_json_bytes 8 * 1024 * 1024
 
   @spec extract_json(String.t()) :: term() | nil
   def extract_json(output) do
     output
     |> candidate_spans()
     |> Enum.sort_by(fn {start, stop} -> start - stop end)
-    |> Enum.take(@max_json_candidates)
-    |> Enum.find_value(fn {start, stop} ->
-      case output |> binary_part(start, stop - start + 1) |> Jason.decode() do
+    |> decode_within_budget(output, @max_json_bytes)
+  end
+
+  defp decode_within_budget([], _output, _budget), do: nil
+
+  defp decode_within_budget([{start, stop} | rest], output, budget) do
+    length = stop - start + 1
+
+    if length > budget do
+      nil
+    else
+      case output |> binary_part(start, length) |> Jason.decode() do
         {:ok, decoded} -> decoded
-        {:error, _} -> nil
+        {:error, _} -> decode_within_budget(rest, output, budget - length)
       end
-    end)
+    end
   end
 
   # One left-to-right pass with a stack of open brackets, rather than a fresh
@@ -443,9 +559,21 @@ defmodule SplatTools.Transform do
 
   defp scan_spans(output, index, open, spans, true, false) do
     case :binary.at(output, index) do
-      ?\\ -> scan_spans(output, index + 1, open, spans, true, true)
-      ?" -> scan_spans(output, index + 1, open, spans, false, false)
-      _ -> scan_spans(output, index + 1, open, spans, true, false)
+      ?\\ ->
+        scan_spans(output, index + 1, open, spans, true, true)
+
+      ?" ->
+        scan_spans(output, index + 1, open, spans, false, false)
+
+      # JSON forbids a raw newline inside a string, so reaching one means the
+      # quote that opened this was ordinary log punctuation rather than the
+      # start of a JSON string. Without this, a single stray `"` anywhere
+      # before the payload swallows the rest of the output.
+      ?\n ->
+        scan_spans(output, index + 1, open, spans, false, false)
+
+      _ ->
+        scan_spans(output, index + 1, open, spans, true, false)
     end
   end
 
@@ -506,32 +634,36 @@ defmodule SplatTools.Transform do
         args: args
       ])
 
-    deadline = System.monotonic_time(:millisecond) + timeout
+    deadline = deadline_for(timeout)
 
-    collect(port, args, deadline, timeout, [])
+    collect(port, args, deadline, timeout, {0, []})
   end
 
-  defp collect(port, args, deadline, timeout, chunks) do
-    remaining = deadline - System.monotonic_time(:millisecond)
+  defp deadline_for(:infinity), do: :infinity
+  defp deadline_for(timeout), do: System.monotonic_time(:millisecond) + timeout
 
+  defp collect(port, args, deadline, timeout, chunks) do
     receive do
       {^port, {:data, chunk}} ->
         collect(port, args, deadline, timeout, add_chunk(chunks, chunk))
 
       {^port, {:exit_status, 0}} ->
-        {:ok, output(chunks)}
+        finish(port, {:ok, output(chunks)})
 
       {^port, {:exit_status, status}} ->
-        {:error,
-         Error.new(:conversion_failed,
-           command: command_line(args),
-           exit_status: status,
-           output: output(chunks)
-         )}
+        finish(
+          port,
+          {:error,
+           Error.new(:conversion_failed,
+             command: command_line(args),
+             exit_status: status,
+             output: output(chunks)
+           )}
+        )
 
       # A port is linked to whoever opened it, so a trapping caller receives
-      # this instead of dying. Without a clause for it the loop would sit
-      # here until the deadline and report a timeout that never happened.
+      # this instead of dying. Without a clause for it the loop would sit here
+      # until the deadline and report a timeout that never happened.
       {:EXIT, ^port, reason} ->
         {:error,
          Error.new(:conversion_failed,
@@ -540,34 +672,69 @@ defmodule SplatTools.Transform do
            output: output(chunks)
          )}
     after
-      max(remaining, 0) ->
+      remaining(deadline) ->
         kill(port)
-        flush(port)
 
-        {:error,
-         Error.new(:timeout,
-           detail: "exceeded #{div(timeout, 1000)}s",
-           command: command_line(args),
-           output: output(chunks)
-         )}
+        finish(
+          port,
+          {:error,
+           Error.new(:timeout,
+             detail: "exceeded #{describe_timeout(timeout)}",
+             command: command_line(args),
+             output: output(chunks)
+           )}
+        )
     end
+  end
+
+  defp remaining(:infinity), do: :infinity
+  defp remaining(deadline), do: max(deadline - System.monotonic_time(:millisecond), 0)
+
+  # A sub-second budget divided into whole seconds is "exceeded 0s", which
+  # tells the reader nothing about what was actually exceeded.
+  defp describe_timeout(:infinity), do: "no limit"
+  defp describe_timeout(ms) when ms < 1000, do: "#{ms}ms"
+  defp describe_timeout(ms), do: "#{div(ms, 1000)}s"
+
+  # Draining happens on *every* exit path, not only the timeout. A port is
+  # linked to its owner, so a caller that traps exits — which a GenServer and
+  # an Oban worker both do — receives `{:EXIT, port, :normal}` after an
+  # ordinary successful run too, and it surfaces later as an unexplained
+  # handle_info. Flushing only the timeout path covered the one case that
+  # cannot happen.
+  defp finish(port, result) do
+    flush(port)
+    result
   end
 
   # A converter that fails after printing for a long time would otherwise
   # attach every byte of it to the error — `yes` under a 300 ms timeout
   # produced a 64 MB error struct, and formatting it to print the last five
-  # lines scanned the lot. Only the tail is ever shown, so only the tail is
-  # kept.
+  # lines scanned the lot.
+  #
+  # The **tail** is what is kept, because that is where a CLI puts its actual
+  # complaint. Getting this backwards is easy and silent: the accumulator is
+  # newest-first, so flattening it without reversing yields the output in
+  # reverse block order, and taking a suffix of that keeps the *oldest* bytes —
+  # discarding the very error the struct exists to carry.
+  #
+  # The running size is carried rather than recomputed: `IO.iodata_length/1`
+  # walks the list, so calling it per chunk is quadratic in chunk count.
   @max_output_bytes 64 * 1024
 
-  defp add_chunk(chunks, chunk) do
-    trimmed = [chunk | chunks]
+  defp add_chunk({size, chunks}, chunk) do
+    size = size + byte_size(chunk)
 
-    if IO.iodata_length(trimmed) > @max_output_bytes * 2 do
-      kept = trimmed |> IO.iodata_to_binary() |> tail_bytes(@max_output_bytes)
-      [kept]
+    if size > @max_output_bytes * 2 do
+      kept =
+        [chunk | chunks]
+        |> Enum.reverse()
+        |> IO.iodata_to_binary()
+        |> tail_bytes(@max_output_bytes)
+
+      {byte_size(kept), [kept]}
     else
-      trimmed
+      {size, [chunk | chunks]}
     end
   end
 
@@ -610,7 +777,7 @@ defmodule SplatTools.Transform do
     ArgumentError -> :ok
   end
 
-  defp output(chunks), do: chunks |> Enum.reverse() |> IO.iodata_to_binary()
+  defp output({_size, chunks}), do: chunks |> Enum.reverse() |> IO.iodata_to_binary()
 
   # Quoted so the reported command can actually be pasted into a shell — a
   # path with a space in it is otherwise two arguments when it is read back.

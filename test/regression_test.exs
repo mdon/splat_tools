@@ -386,12 +386,170 @@ defmodule SplatTools.RegressionTest do
       refute Process.alive?(pid)
     end
 
-    # Every other invalid option returns an error tuple; a malformed camera
-    # raised a FunctionClauseError from a private helper.
-    test "a malformed camera is rejected with a message that says what is wrong" do
-      assert_raise ArgumentError, ~r/:position and :target/, fn ->
-        Transform.render_preview("in.ply", "out.webp", camera: %{nonsense: true})
+    # Every other invalid option returns an error tuple. The first attempt at
+    # this only relabelled the exception — a caller still could not handle it
+    # the way it handles every other bad option, which is the whole point.
+    test "a malformed camera is rejected with an error tuple, not an exception" do
+      for bad <- [%{nonsense: true}, %{position: [1, 2, 3], target: [0, 0, 0]}, "camera", 42] do
+        assert {:error, %{kind: :bad_option} = error} =
+                 Transform.render_preview("in.ply", "out.webp", camera: bad)
+
+        assert Exception.message(error) =~ ":position and :target",
+               "camera #{inspect(bad)} was not rejected clearly"
       end
+    end
+  end
+
+  # Defects the SECOND fix round introduced, or claimed to fix and did not.
+  describe "third-pass regressions" do
+    setup do
+      Application.put_env(:splat_tools, :executable, "/bin/sh")
+      on_exit(fn -> Application.delete_env(:splat_tools, :executable) end)
+      :ok
+    end
+
+    # The accumulator is newest-first, so flattening it without reversing gave
+    # the output in reverse block order and taking a suffix kept the OLDEST
+    # bytes — discarding the converter's actual complaint, which is the only
+    # reason the output is attached to the error at all.
+    test "the retained output is the tail, where the error is" do
+      script =
+        "for i in $(seq 1 40000); do echo \"padding $i aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"; done; " <>
+          "echo 'REAL_ERROR: corrupt at row 4211'; exit 1"
+
+      assert {:error, error} = Transform.run(["-c", script], timeout: 60_000)
+
+      assert error.output =~ "REAL_ERROR", "the error message was trimmed away"
+      assert error.output =~ "padding 39999", "the retained bytes are not the most recent"
+      assert byte_size(error.output) <= 192 * 1024
+    end
+
+    # A port links to its owner, so a caller that traps exits — which a
+    # GenServer and an Oban worker both do — receives {:EXIT, port, :normal}
+    # after an ordinary SUCCESS. Draining only the timeout path covered the
+    # one case that cannot happen.
+    test "a trapping caller's mailbox is empty after a successful run" do
+      parent = self()
+
+      spawn(fn ->
+        Process.flag(:trap_exit, true)
+        {:ok, _} = Transform.run(["-c", "echo hi"], timeout: 5_000)
+        Process.sleep(200)
+        {:messages, messages} = Process.info(self(), :messages)
+        send(parent, {:mailbox, messages})
+      end)
+
+      assert_receive {:mailbox, []}, 10_000
+    end
+
+    test "a trapping caller's mailbox is empty after a failure" do
+      parent = self()
+
+      spawn(fn ->
+        Process.flag(:trap_exit, true)
+        {:error, _} = Transform.run(["-c", "exit 3"], timeout: 5_000)
+        Process.sleep(200)
+        {:messages, messages} = Process.info(self(), :messages)
+        send(parent, {:mailbox, messages})
+      end)
+
+      assert_receive {:mailbox, []}, 10_000
+    end
+
+    # div(400, 1000) is 0, so every sub-second budget reported "exceeded 0s".
+    test "a sub-second timeout names the budget in milliseconds" do
+      assert {:error, error} = Transform.run(["-c", "sleep 5"], timeout: 400)
+
+      assert error.detail =~ "400ms"
+      refute error.detail =~ "0s"
+    end
+
+    test "an infinite timeout does not raise" do
+      assert {:ok, _} = Transform.run(["-c", "echo ok"], timeout: :infinity)
+    end
+
+    # String state carried across the whole output, so one unbalanced quote in
+    # a log line swallowed everything after it. JSON forbids a raw newline
+    # inside a string, so a newline ends the state.
+    test "a stray quote before the payload does not poison the scan" do
+      assert Transform.extract_json(~s(oops \" unterminated\n{"n":5}\ndone)) == %{"n" => 5}
+    end
+
+    test "a quote inside a real JSON string still works" do
+      assert Transform.extract_json(~s(banner\n{"a":"say \\"hi\\""}\ndone)) == %{
+               "a" => ~s(say "hi")
+             }
+    end
+
+    # A fixed cap of twenty candidates stepped past the payload when the
+    # output carried more small balanced fragments than that first.
+    test "many small fragments before the payload do not hide it" do
+      bar = Enum.map_join(1..40, "\n", fn i -> "[#{String.duplicate("=", i)}]" end)
+
+      assert Transform.extract_json(bar <> "\n" <> ~s({"n":4}) <> "\ndone") == %{"n" => 4}
+    end
+  end
+
+  describe "third-pass regressions with the tool" do
+    @describetag :integration
+
+    setup do
+      unless SplatTools.Transform.available?(), do: raise("splat-transform not installed")
+      :ok
+    end
+
+    # Promotion renamed file by file with no rollback, so a failure part way
+    # left the destination holding files from two different runs — an asset
+    # that is internally inconsistent and indistinguishable from a good one.
+    @tag :tmp_dir
+    test "a failed promotion replaces nothing", %{tmp_dir: tmp_dir} do
+      output = Path.join(tmp_dir, "meta.json")
+      assert {:ok, _} = Transform.convert(fixture("splat_sh0.ply"), output)
+
+      written = tmp_dir |> File.ls!() |> Enum.sort()
+      stamps = Map.new(written, &{&1, File.stat!(Path.join(tmp_dir, &1)).mtime})
+
+      # Occupy one sidecar's name with a directory, which no rename can replace.
+      victim = Enum.find(written, &String.ends_with?(&1, ".webp"))
+      File.rm!(Path.join(tmp_dir, victim))
+      File.mkdir_p!(Path.join(tmp_dir, victim))
+
+      assert {:error, %{kind: :bad_output}} =
+               Transform.convert(fixture("splat_sh0.ply"), output)
+
+      for {name, mtime} <- stamps, name != victim do
+        assert File.stat!(Path.join(tmp_dir, name)).mtime == mtime,
+               "#{name} was replaced by a conversion that then failed"
+      end
+
+      refute Enum.any?(File.ls!(tmp_dir), &String.starts_with?(&1, ".splat_tools-"))
+    end
+
+    # File.ls! raised straight out of a function whose contract is a tuple.
+    @tag :tmp_dir
+    test "an unreadable staging directory is an error, not an exception", %{tmp_dir: tmp_dir} do
+      # A destination that is a file rather than a directory makes mkdir_p fail.
+      File.write!(Path.join(tmp_dir, "wall"), "")
+
+      assert {:error, %SplatTools.Error{}} =
+               Transform.convert(fixture("splat_sh0.ply"), Path.join([tmp_dir, "wall", "x.sog"]))
+    end
+
+    @tag :tmp_dir
+    test "sweep_staging removes what a killed caller left behind", %{tmp_dir: tmp_dir} do
+      leftover = Path.join(tmp_dir, ".splat_tools-1234-5678")
+      File.mkdir_p!(leftover)
+      File.write!(Path.join(leftover, "partial.sog"), "half a file")
+      File.mkdir_p!(Path.join(tmp_dir, "keep-me"))
+
+      assert Transform.sweep_staging(tmp_dir) == 1
+
+      refute File.exists?(leftover)
+      assert File.exists?(Path.join(tmp_dir, "keep-me"))
+    end
+
+    test "sweeping a directory that does not exist is harmless" do
+      assert Transform.sweep_staging("/definitely/not/here") == 0
     end
   end
 

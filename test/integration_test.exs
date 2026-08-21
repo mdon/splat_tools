@@ -147,14 +147,21 @@ defmodule SplatTools.IntegrationTest do
       # There is no CPU rasterisation path, so this legitimately fails on a
       # headless machine — the point is that it fails *cleanly* rather than
       # taking the whole conversion down with it.
-      case SplatTools.prepare(fixture("splat_sh0.ply"), tmp_dir, preview: true) do
-        {:ok, asset} ->
-          assert String.ends_with?(asset.preview, ".webp")
-          assert File.exists?(asset.preview)
+      assert {:ok, asset} = SplatTools.prepare(fixture("splat_sh0.ply"), tmp_dir, preview: true)
 
-        {:error, error} ->
-          assert error.kind in [:conversion_failed, :bad_output, :timeout]
-          assert is_binary(Exception.message(error))
+      # A preview needs a GPU, so on a headless machine it legitimately fails —
+      # and a failure no longer fails the conversion. Both outcomes are valid;
+      # what must hold is that the .sog exists either way and that a missing
+      # preview says why.
+      assert File.exists?(asset.sog)
+
+      if asset.preview do
+        assert String.ends_with?(asset.preview, ".webp")
+        assert File.exists?(asset.preview)
+        refute asset.preview_error
+      else
+        assert asset.preview_error
+        assert is_binary(Exception.message(asset.preview_error))
       end
     catch
       :skip -> :ok
