@@ -148,33 +148,73 @@ defmodule SplatTools.Transform do
      Error.new(:bad_option, detail: "the #{role} path must be a string, got #{inspect(path)}")}
   end
 
-  # Writes to a unique sibling and renames on success. The sibling keeps the
-  # destination's extension, because the converter picks its output format
-  # from it.
+  # Staged through a temporary *directory* rather than a renamed sibling, so
+  # the output keeps the exact filename the caller asked for.
+  #
+  # That matters more than it sounds. `splat-transform` chooses its format
+  # from the whole name, not the last extension: `.compressed.ply` is a
+  # different format from `.ply`, and `meta.json` is a third that also writes
+  # `.webp` files beside itself. Any scheme that renames the file — inserting
+  # a token before the extension — silently produces the wrong format for the
+  # first, and cannot move the sidecars for the second. A directory sidesteps
+  # both: the tool sees the real name, and everything it writes is collected.
+  #
+  # The directory is created inside the destination's own, so promoting is a
+  # rename on the same filesystem rather than a copy.
   defp staged(output, build_args, opts) do
-    temp = temp_sibling(output)
+    destination = Path.dirname(output)
+    staging = staging_dir(destination)
+    temp = Path.join(staging, Path.basename(output))
     args = build_args.(temp)
 
-    result =
-      with {:ok, _} <- run(args, opts),
+    try do
+      with :ok <- prepare_staging(staging, args),
+           {:ok, _} <- run(args, opts),
            :ok <- confirm_written(temp, args) do
-        promote(temp, output, args)
+        promote(staging, destination, output, args)
       end
-
-    if match?({:error, _}, result), do: File.rm(temp)
-    result
+    after
+      # `after` rather than a check on the result: a caller killed mid-run
+      # would otherwise leave the directory behind, and since every attempt
+      # picks a fresh name they would accumulate with nothing to collect them.
+      File.rm_rf(staging)
+    end
   end
 
-  defp temp_sibling(output) do
-    extension = Path.extname(output)
-    base = Path.basename(output, extension)
-    unique = System.unique_integer([:positive])
-
-    Path.join(Path.dirname(output), "#{base}.tmp-#{unique}#{extension}")
+  # The OS pid is in the name because `System.unique_integer/1` is node-local:
+  # two releases converting into the same directory draw from the same small
+  # range and pick the same numbers.
+  defp staging_dir(destination) do
+    Path.join(destination, ".splat_tools-#{:os.getpid()}-#{System.unique_integer([:positive])}")
   end
 
-  defp promote(temp, output, args) do
-    case File.rename(temp, output) do
+  defp prepare_staging(staging, args) do
+    case File.mkdir_p(staging) do
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        {:error,
+         Error.new(:bad_output,
+           detail: "could not create a staging directory: #{:file.format_error(reason)}",
+           command: command_line(args)
+         )}
+    end
+  end
+
+  # Everything the tool wrote is moved, not just the named output: a
+  # `meta.json` conversion also emits `.webp` files beside it, and leaving
+  # those in the staging directory would delete them with it.
+  defp promote(staging, destination, output, args) do
+    staging
+    |> File.ls!()
+    |> Enum.reduce_while(:ok, fn name, :ok ->
+      case File.rename(Path.join(staging, name), Path.join(destination, name)) do
+        :ok -> {:cont, :ok}
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
+    end)
+    |> case do
       :ok ->
         {:ok, output}
 
@@ -303,8 +343,18 @@ defmodule SplatTools.Transform do
     ] ++ fov_args(Map.get(camera, :fov))
   end
 
-  defp fov_args(nil), do: []
-  defp fov_args(fov), do: ["--camera-fov", :erlang.float_to_binary(fov / 1, [:short])]
+  # Every other invalid option in this module returns {:error, %Error{}}, so a
+  # malformed camera must not be the one that raises.
+  defp camera_args(other) do
+    raise ArgumentError,
+          ":camera must be a map with :position and :target, got #{inspect(other)}"
+  end
+
+  defp fov_args(fov) when is_number(fov) do
+    ["--camera-fov", :erlang.float_to_binary(fov / 1, [:short])]
+  end
+
+  defp fov_args(_fov), do: []
 
   @doc """
   Reports per-column statistics as parsed JSON.
@@ -349,57 +399,75 @@ defmodule SplatTools.Transform do
 
   Returns the decoded value, or `nil` if nothing in the output is JSON.
   """
+  # Largest-first, so the real payload beats an empty `{}` in a debug line —
+  # but bounded, because deeply nested output produces a span per bracket and
+  # attempting to decode all of them is the same quadratic trap in another
+  # shape. The payload is the largest thing that parses; if it is not in the
+  # twenty largest candidates, it is not what this is looking for.
+  @max_json_candidates 20
+
   @spec extract_json(String.t()) :: term() | nil
   def extract_json(output) do
     output
     |> candidate_spans()
-    |> Enum.map(fn {start, stop} -> binary_part(output, start, stop - start + 1) end)
-    |> Enum.sort_by(&byte_size/1, :desc)
-    |> Enum.find_value(fn candidate ->
-      case Jason.decode(candidate) do
+    |> Enum.sort_by(fn {start, stop} -> start - stop end)
+    |> Enum.take(@max_json_candidates)
+    |> Enum.find_value(fn {start, stop} ->
+      case output |> binary_part(start, stop - start + 1) |> Jason.decode() do
         {:ok, decoded} -> decoded
         {:error, _} -> nil
       end
     end)
   end
 
-  defp candidate_spans(output) do
-    for start <- 0..(byte_size(output) - 1)//1,
-        :binary.at(output, start) in [?{, ?[],
-        stop = balanced_end(output, start),
-        stop != nil,
-        do: {start, stop}
+  # One left-to-right pass with a stack of open brackets, rather than a fresh
+  # balanced walk from every `{` and `[`. The old shape was quadratic, and an
+  # *unmatched* opener scanned to end of output every time: a 1.1 MB log with
+  # a stray brace on 5% of its lines took 5.6 seconds, and 100 000 unmatched
+  # braces took 49. Verbose or crashing output carrying a JS object in a stack
+  # trace is exactly when this runs.
+  #
+  # Popping on every close records nested spans too, not just top-level ones,
+  # which matters because a stray unmatched opener earlier in the output would
+  # otherwise swallow the real payload into a region that never closes.
+  defp candidate_spans(output), do: scan_spans(output, 0, [], [], false, false)
+
+  defp scan_spans(output, index, _open, spans, _in_string?, _escaped?)
+       when index >= byte_size(output) do
+    spans
   end
 
-  # Walks from an opening bracket to its match, tracking nesting and skipping
-  # anything inside a string, so a brace in a JSON string value cannot end the
-  # scan early.
-  defp balanced_end(output, start), do: scan(output, start, 0, false, false)
+  defp scan_spans(output, index, open, spans, in_string?, true) do
+    scan_spans(output, index + 1, open, spans, in_string?, false)
+  end
 
-  defp scan(output, index, _depth, _in_string?, _escaped?) when index >= byte_size(output),
-    do: nil
-
-  defp scan(output, index, depth, in_string?, true),
-    do: scan(output, index + 1, depth, in_string?, false)
-
-  defp scan(output, index, depth, true, false), do: scan_in_string(output, index, depth)
-  defp scan(output, index, depth, false, false), do: scan_in_code(output, index, depth)
-
-  defp scan_in_string(output, index, depth) do
+  defp scan_spans(output, index, open, spans, true, false) do
     case :binary.at(output, index) do
-      ?\\ -> scan(output, index + 1, depth, true, true)
-      ?" -> scan(output, index + 1, depth, false, false)
-      _ -> scan(output, index + 1, depth, true, false)
+      ?\\ -> scan_spans(output, index + 1, open, spans, true, true)
+      ?" -> scan_spans(output, index + 1, open, spans, false, false)
+      _ -> scan_spans(output, index + 1, open, spans, true, false)
     end
   end
 
-  defp scan_in_code(output, index, depth) do
+  defp scan_spans(output, index, open, spans, false, false) do
     case :binary.at(output, index) do
-      ?" -> scan(output, index + 1, depth, true, false)
-      char when char in [?{, ?[] -> scan(output, index + 1, depth + 1, false, false)
-      char when char in [?}, ?]] and depth == 1 -> index
-      char when char in [?}, ?]] -> scan(output, index + 1, depth - 1, false, false)
-      _ -> scan(output, index + 1, depth, false, false)
+      ?" ->
+        scan_spans(output, index + 1, open, spans, true, false)
+
+      char when char in [?{, ?[] ->
+        scan_spans(output, index + 1, [index | open], spans, false, false)
+
+      char when char in [?}, ?]] ->
+        case open do
+          [start | rest] ->
+            scan_spans(output, index + 1, rest, [{start, index} | spans], false, false)
+
+          [] ->
+            scan_spans(output, index + 1, [], spans, false, false)
+        end
+
+      _ ->
+        scan_spans(output, index + 1, open, spans, false, false)
     end
   end
 
@@ -440,15 +508,15 @@ defmodule SplatTools.Transform do
 
     deadline = System.monotonic_time(:millisecond) + timeout
 
-    collect(port, args, deadline, [])
+    collect(port, args, deadline, timeout, [])
   end
 
-  defp collect(port, args, deadline, chunks) do
+  defp collect(port, args, deadline, timeout, chunks) do
     remaining = deadline - System.monotonic_time(:millisecond)
 
     receive do
       {^port, {:data, chunk}} ->
-        collect(port, args, deadline, [chunk | chunks])
+        collect(port, args, deadline, timeout, add_chunk(chunks, chunk))
 
       {^port, {:exit_status, 0}} ->
         {:ok, output(chunks)}
@@ -460,20 +528,66 @@ defmodule SplatTools.Transform do
            exit_status: status,
            output: output(chunks)
          )}
+
+      # A port is linked to whoever opened it, so a trapping caller receives
+      # this instead of dying. Without a clause for it the loop would sit
+      # here until the deadline and report a timeout that never happened.
+      {:EXIT, ^port, reason} ->
+        {:error,
+         Error.new(:conversion_failed,
+           detail: "the converter's port exited: #{inspect(reason)}",
+           command: command_line(args),
+           output: output(chunks)
+         )}
     after
       max(remaining, 0) ->
         kill(port)
+        flush(port)
 
         {:error,
          Error.new(:timeout,
-           detail: "exceeded #{div(deadline_span(deadline), 1000)}s",
+           detail: "exceeded #{div(timeout, 1000)}s",
            command: command_line(args),
            output: output(chunks)
          )}
     end
   end
 
-  defp deadline_span(deadline), do: max(deadline - System.monotonic_time(:millisecond), 0) + 1
+  # A converter that fails after printing for a long time would otherwise
+  # attach every byte of it to the error — `yes` under a 300 ms timeout
+  # produced a 64 MB error struct, and formatting it to print the last five
+  # lines scanned the lot. Only the tail is ever shown, so only the tail is
+  # kept.
+  @max_output_bytes 64 * 1024
+
+  defp add_chunk(chunks, chunk) do
+    trimmed = [chunk | chunks]
+
+    if IO.iodata_length(trimmed) > @max_output_bytes * 2 do
+      kept = trimmed |> IO.iodata_to_binary() |> tail_bytes(@max_output_bytes)
+      [kept]
+    else
+      trimmed
+    end
+  end
+
+  defp tail_bytes(binary, limit) when byte_size(binary) <= limit, do: binary
+
+  defp tail_bytes(binary, limit) do
+    binary_part(binary, byte_size(binary) - limit, limit)
+  end
+
+  # Closing a port does not discard messages it has already delivered. Left in
+  # place they surface later as unexpected `handle_info` callbacks in whatever
+  # GenServer or Oban worker made the call.
+  defp flush(port) do
+    receive do
+      {^port, _anything} -> flush(port)
+      {:EXIT, ^port, _reason} -> flush(port)
+    after
+      0 -> :ok
+    end
+  end
 
   # Closing the port only closes the pipe; the child goes on running. The OS
   # pid has to be signalled directly, and it is read before the close because

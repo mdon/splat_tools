@@ -223,5 +223,177 @@ defmodule SplatTools.RegressionTest do
     end
   end
 
+  # Defects the FIRST fix round introduced. Fixing a review's findings creates
+  # its own bugs, which is the argument for reviewing again afterwards.
+  describe "second-pass regressions" do
+    @describetag :integration
+
+    setup do
+      unless SplatTools.Transform.available?(), do: raise("splat-transform not installed")
+      :ok
+    end
+
+    # Path.extname/1 sees only the LAST extension, so "out.compressed.ply"
+    # staged as "out.compressed.tmp-N.ply" — which splat-transform reads as a
+    # plain .ply. Zero exit status, a file at the right path, and no
+    # compression: the only silent one of the lot.
+    @tag :tmp_dir
+    test "a multi-part output name keeps its format", %{tmp_dir: tmp_dir} do
+      output = Path.join(tmp_dir, "out.compressed.ply")
+
+      assert {:ok, ^output} = SplatTools.Transform.convert(fixture("splat_sh0.ply"), output)
+
+      header = output |> File.read!() |> binary_part(0, 200)
+
+      assert header =~ "element chunk",
+             "the file is a plain PLY — the compressed format was silently lost"
+    end
+
+    # meta.json is a format chosen by the whole filename, and it writes .webp
+    # files beside itself. Staging by rename could neither name it correctly
+    # nor collect the sidecars.
+    @tag :tmp_dir
+    test "a multi-file output brings its sidecars with it", %{tmp_dir: tmp_dir} do
+      output = Path.join(tmp_dir, "meta.json")
+
+      assert {:ok, ^output} = SplatTools.Transform.convert(fixture("splat_sh0.ply"), output)
+
+      written = File.ls!(tmp_dir)
+
+      assert "meta.json" in written
+      assert Enum.any?(written, &String.ends_with?(&1, ".webp"))
+      refute Enum.any?(written, &String.starts_with?(&1, ".splat_tools-"))
+    end
+
+    @tag :tmp_dir
+    test "no staging directory is left behind on failure", %{tmp_dir: tmp_dir} do
+      assert {:error, _} =
+               SplatTools.Transform.convert(fixture("splat_sh0.ply"), Path.join(tmp_dir, "x.sog"),
+                 extra_args: ["--definitely-not-a-flag"]
+               )
+
+      assert File.ls!(tmp_dir) == []
+    end
+
+    # Staging made convert overwrite the destination, and prepare/3 then
+    # deleted the .sog when the preview failed — so a deliverable that existed
+    # before the call was replaced and then removed.
+    @tag :tmp_dir
+    test "a failed preview does not destroy the converted file", %{tmp_dir: tmp_dir} do
+      # A directory where the preview wants to write is a deterministic
+      # failure, which beats relying on whether this machine has a GPU.
+      File.mkdir_p!(Path.join(tmp_dir, "splat_sh0.webp"))
+
+      assert {:ok, asset} = SplatTools.prepare(fixture("splat_sh0.ply"), tmp_dir, preview: true)
+
+      assert asset.preview == nil
+      assert asset.preview_error
+
+      # The conversion is what the caller asked for, and it succeeded.
+      assert File.exists?(asset.sog)
+      assert File.stat!(asset.sog).size > 0
+    end
+
+    # -H caps the bands rather than setting them, and this is the number the
+    # docs tell the caller to persist.
+    @tag :tmp_dir
+    test "sh_bands reports what the file has, not what was asked for", %{tmp_dir: tmp_dir} do
+      assert {:ok, asset} =
+               SplatTools.prepare(fixture("splat_sh0.ply"), tmp_dir, sh_bands: 3)
+
+      assert asset.sh_bands == 0, "reported the requested cap rather than the actual bands"
+    end
+  end
+
+  describe "second-pass regressions without the tool" do
+    # candidate_spans/1 ran a fresh balanced walk from every { and [, and an
+    # unmatched opener scanned to end of output each time. A 1.1 MB log with a
+    # stray brace on 5% of its lines took 5.6 seconds.
+    test "extracting JSON from a large log with stray braces stays fast" do
+      log =
+        1..10_000
+        |> Enum.map_join(fn i -> "line #{i} { stray\n" end)
+        |> Kernel.<>(~s({"numGaussians": 4}\ndone))
+
+      {microseconds, result} = :timer.tc(fn -> Transform.extract_json(log) end)
+
+      assert result == %{"numGaussians" => 4}
+
+      assert microseconds < 500_000,
+             "took #{div(microseconds, 1000)}ms on #{byte_size(log)} bytes"
+    end
+
+    test "a payload after an unmatched opener is still found" do
+      assert Transform.extract_json(~s({ oops\n{"n": 4}\ndone)) == %{"n" => 4}
+    end
+
+    # The timeout reported the time *remaining* when it fired — always about
+    # zero — rather than the budget that was exceeded.
+    test "a timeout names the budget it exceeded" do
+      Application.put_env(:splat_tools, :executable, "/bin/sh")
+      on_exit(fn -> Application.delete_env(:splat_tools, :executable) end)
+
+      assert {:error, error} = Transform.run(["-c", "sleep 5"], timeout: 1200)
+      assert error.detail =~ "exceeded 1s"
+      refute error.detail =~ "exceeded 0s"
+    end
+
+    # A converter that printed for a long time before failing attached every
+    # byte to the error: `yes` under a 300ms timeout produced 64 MB.
+    test "a chatty failure does not retain unbounded output" do
+      Application.put_env(:splat_tools, :executable, "/bin/sh")
+      on_exit(fn -> Application.delete_env(:splat_tools, :executable) end)
+
+      assert {:error, error} = Transform.run(["-c", "yes"], timeout: 400)
+      assert byte_size(error.output) <= 128 * 1024
+      assert is_binary(Exception.message(error))
+    end
+
+    # Closing a port does not discard messages it has already delivered. Left
+    # in place they surface as unexpected handle_info callbacks in whatever
+    # GenServer or Oban worker made the call.
+    test "a timeout leaves no port messages in the caller's mailbox" do
+      Application.put_env(:splat_tools, :executable, "/bin/sh")
+      on_exit(fn -> Application.delete_env(:splat_tools, :executable) end)
+
+      task =
+        Task.async(fn ->
+          {:error, _} = Transform.run(["-c", "yes"], timeout: 300)
+          Process.sleep(150)
+          {:messages, messages} = Process.info(self(), :messages)
+          messages
+        end)
+
+      assert Task.await(task, 10_000) == []
+    end
+
+    # A port links to whoever opened it, so a trapping caller receives an EXIT
+    # instead of dying. With no clause for it the loop sat there until the
+    # deadline and reported a timeout that never happened.
+    test "a trapping caller is not killed by the port" do
+      Application.put_env(:splat_tools, :executable, "/bin/sh")
+      on_exit(fn -> Application.delete_env(:splat_tools, :executable) end)
+
+      parent = self()
+
+      pid =
+        spawn(fn ->
+          Process.flag(:trap_exit, true)
+          send(parent, {:done, Transform.run(["-c", "sleep 0.1; exit 3"], timeout: 5_000)})
+        end)
+
+      assert_receive {:done, {:error, %{kind: :conversion_failed}}}, 10_000
+      refute Process.alive?(pid)
+    end
+
+    # Every other invalid option returns an error tuple; a malformed camera
+    # raised a FunctionClauseError from a private helper.
+    test "a malformed camera is rejected with a message that says what is wrong" do
+      assert_raise ArgumentError, ~r/:position and :target/, fn ->
+        Transform.render_preview("in.ply", "out.webp", camera: %{nonsense: true})
+      end
+    end
+  end
+
   defp fixture(name), do: Path.join([__DIR__, "fixtures", name])
 end

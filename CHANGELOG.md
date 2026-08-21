@@ -65,6 +65,46 @@ wrong, so each item below was reproduced first.
 - Column extraction now asks `ply` for only the three position properties
   rather than decoding all sixty and discarding fifty-seven.
 
+### Fixed — second review pass
+
+Three of these were created by the first fix round, which is the argument for
+reviewing again after fixing rather than only before.
+
+- **A multi-part output name silently lost its format.** `Path.extname/1` sees
+  only the last extension, so staging renamed `out.compressed.ply` to
+  `out.compressed.tmp-N.ply` — which the converter reads as a plain `.ply`.
+  Zero exit status, a file at the right path, and no compression. Output is
+  now staged through a temporary *directory*, so the tool sees the exact name
+  the caller asked for; that also collects the `.webp` sidecars a `meta.json`
+  conversion writes, which a renamed sibling could never have moved.
+- **A failed preview destroyed the converted file.** Staging made the
+  conversion overwrite the destination, and the preview failure path then
+  deleted it — so a deliverable that existed before the call was replaced and
+  removed. A preview failure no longer fails the conversion at all, which is
+  what `:preview`'s own documentation always said it should do; the reason
+  arrives in `asset.preview_error`.
+- **`sh_bands` reported the request rather than the file.** `-H n` caps the
+  bands, so asking for 3 from a file carrying 0 still yields 0 — and this is
+  the number the docs tell callers to persist.
+- **`extract_json/1` was quadratic.** It began a fresh balanced walk at every
+  `{` and `[`, and an unmatched opener scanned to end of output each time: a
+  1.1 MB log with a stray brace on 5% of its lines took 5.6 seconds. It is now
+  a single stack-based pass.
+- **A timed-out conversion retained everything it had printed.** `yes` under a
+  300 ms timeout produced a 64 MB error struct. Only the tail is ever shown,
+  so only the tail is kept.
+- **A timeout left port messages in the caller's mailbox**, where they surface
+  as unexpected `handle_info` callbacks in a GenServer or Oban worker; and a
+  caller that traps exits blocked until the deadline and got a bogus timeout,
+  because the loop had no clause for the port's `EXIT`.
+- **Every timeout reported "exceeded 0s"** — the span measured the time
+  remaining when it fired rather than the budget that was exceeded.
+- **A temporary file survived a caller killed mid-run**, accumulating with
+  nothing to collect it, and its name drew on a node-local counter that two
+  releases in the same directory pick identically.
+- **A malformed `:camera` raised a `FunctionClauseError`** where every other
+  invalid option in the module returns an error tuple.
+
 ### Changed
 
 - `Camera.from_bounds/2` returns `{:ok, camera}` rather than a bare camera,

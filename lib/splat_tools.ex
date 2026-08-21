@@ -65,6 +65,7 @@ defmodule SplatTools do
           source: Path.t(),
           sog: Path.t(),
           preview: Path.t() | nil,
+          preview_error: Error.t() | nil,
           source_splat_count: non_neg_integer(),
           nan_filtered: boolean(),
           sh_bands: 0..3,
@@ -104,8 +105,10 @@ defmodule SplatTools do
       place the output outside `output_dir`.
     * `:sh_bands` — see `SplatTools.Transform.convert/3`
     * `:preview` — also render a `.webp` preview, from the converted file.
-      **Off by default: it needs a GPU or a software Vulkan driver**, and
-      failing a whole conversion for a thumbnail would be the wrong trade.
+      **Off by default: it needs a GPU or a software Vulkan driver.** A preview
+      that fails does not fail the conversion — that would be the wrong trade,
+      and it would mean discarding a finished `.sog` over a thumbnail. The
+      asset comes back with `preview: nil` and the reason in `preview_error`.
     * `:timeout` — milliseconds for the conversion
     * `:percentile`, `:fov`, `:margin`, `:elevation` — camera framing, see
       `SplatTools.Camera`
@@ -131,18 +134,24 @@ defmodule SplatTools do
   # it shows what will actually be served — and so it inherits the NaN
   # filtering the conversion already did instead of meeting the dirty data
   # again.
+  #
+  # A preview failure does not fail the conversion. The option's own
+  # documentation says failing a whole conversion for a thumbnail would be the
+  # wrong trade, and the alternative turned out to be worse than untidy: the
+  # conversion has already replaced whatever was at the destination, so
+  # deleting it on a preview failure destroys a deliverable that existed
+  # before the call. The error travels in the asset instead of being swallowed.
   defp finish(source, sog_path, output_dir, name, info, camera_data, opts) do
-    case maybe_preview(sog_path, output_dir, name, camera_data.camera, opts) do
-      {:ok, preview} ->
-        {:ok, build_asset(source, sog_path, preview, info, camera_data, opts)}
+    {preview, preview_error} =
+      case maybe_preview(sog_path, output_dir, name, camera_data.camera, opts) do
+        {:ok, preview} -> {preview, nil}
+        {:error, error} -> {nil, error}
+      end
 
-      {:error, _} = error ->
-        # A converted file with no preview is a half-finished job, and leaving
-        # it behind means the next attempt is a retry over someone else's
-        # output.
-        File.rm(sog_path)
-        error
-    end
+    {:ok,
+     source
+     |> build_asset(sog_path, preview, info, camera_data, opts)
+     |> Map.put(:preview_error, preview_error)}
   end
 
   # A name is a filename, not a path. `name: "../../elsewhere"` would
@@ -175,7 +184,10 @@ defmodule SplatTools do
       preview: preview,
       source_splat_count: info.splat_count,
       nan_filtered: Keyword.get(opts, :filter_nan, true),
-      sh_bands: Keyword.get(opts, :sh_bands, info.sh_bands),
+      # `-H n` caps the bands rather than setting them, so asking for 3 from a
+      # file that carries 0 still produces 0. Reporting the request would put
+      # a number in the caller's database that the file does not support.
+      sh_bands: min(Keyword.get(opts, :sh_bands, info.sh_bands), info.sh_bands),
       sh_coefficients: info.sh_coefficients,
       bytes_per_splat: info.bytes_per_splat,
       source_bytes: file_size(source),
