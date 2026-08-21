@@ -150,6 +150,30 @@ was rewriting. The pattern is now confirmed three times over.
   round's renamed-sibling mechanism, and now states plainly that `convert/3`
   replaces the destination and does not remove an earlier run's other outputs.
 
+### Fixed — fourth review pass
+
+- **A failed promotion destroyed the previous run's file.** The rollback added
+  last round moved this run's files back into the staging directory — which is
+  deleted when the conversion ends. So a promotion that failed part way left
+  the destination missing a file it had before the call. A locked or immutable
+  file passes the pre-flight (`lstat` reports it as ordinary) and fails at the
+  rename, which is all it takes. Existing files are now moved aside first and
+  put back on failure. A stale asset is recoverable; one with a hole in it is
+  not.
+- **The mailbox fix still leaked about one run in a hundred.** Draining with
+  `receive ... after 0` is a race — the exit status and the link signal are
+  delivered separately, so the process can wake on the status and drain before
+  the signal has arrived. The port is now unlinked when it is opened, so no
+  signal is ever sent. Third attempt at this defect, and the first without a
+  race.
+- **`sweep_staging/1` deleted the working directory of a running conversion.**
+  Its own documentation says to run it on a schedule; doing so broke
+  conversions and reported that they had written no file. It now only removes
+  directories older than `:older_than` (default one hour), and only
+  directories — a plain file sharing the prefix was being deleted too.
+- **`extract_json/1` gave up instead of skipping** when the largest candidate
+  exceeded the whole budget, losing a payload that was present and affordable.
+
 ### Changed
 
 - `Camera.from_bounds/2` returns `{:ok, camera}` rather than a bare camera,

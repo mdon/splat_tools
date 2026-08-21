@@ -483,6 +483,15 @@ defmodule SplatTools.RegressionTest do
 
     # A fixed cap of twenty candidates stepped past the payload when the
     # output carried more small balanced fragments than that first.
+    # Candidates are largest-first, so an oversized one at the front is
+    # exactly when the payload is still behind it — abandoning there lost a
+    # value that was present and affordable.
+    test "an unparseable giant span does not hide the payload behind it" do
+      giant = "[" <> String.duplicate("not json,", 20_000) <> "]"
+
+      assert Transform.extract_json(giant <> "\n" <> ~s({"n":9}) <> "\ndone") == %{"n" => 9}
+    end
+
     test "many small fragments before the payload do not hide it" do
       bar = Enum.map_join(1..40, "\n", fn i -> "[#{String.duplicate("=", i)}]" end)
 
@@ -501,38 +510,101 @@ defmodule SplatTools.RegressionTest do
     # Promotion renamed file by file with no rollback, so a failure part way
     # left the destination holding files from two different runs — an asset
     # that is internally inconsistent and indistinguishable from a good one.
+    # A directory at the destination is caught by the pre-flight, before
+    # anything moves. That is the easy half.
     @tag :tmp_dir
-    test "a failed promotion replaces nothing", %{tmp_dir: tmp_dir} do
+    test "a promotion blocked before it starts replaces nothing", %{tmp_dir: tmp_dir} do
       output = Path.join(tmp_dir, "meta.json")
       assert {:ok, _} = Transform.convert(fixture("splat_sh0.ply"), output)
 
-      written = tmp_dir |> File.ls!() |> Enum.sort()
-      stamps = Map.new(written, &{&1, File.stat!(Path.join(tmp_dir, &1)).mtime})
+      contents = snapshot(tmp_dir)
 
-      # Occupy one sidecar's name with a directory, which no rename can replace.
-      victim = Enum.find(written, &String.ends_with?(&1, ".webp"))
+      victim = contents |> Map.keys() |> Enum.find(&String.ends_with?(&1, ".webp"))
       File.rm!(Path.join(tmp_dir, victim))
       File.mkdir_p!(Path.join(tmp_dir, victim))
 
       assert {:error, %{kind: :bad_output}} =
                Transform.convert(fixture("splat_sh0.ply"), output)
 
-      for {name, mtime} <- stamps, name != victim do
-        assert File.stat!(Path.join(tmp_dir, name)).mtime == mtime,
+      for {name, bytes} <- contents, name != victim do
+        assert File.read!(Path.join(tmp_dir, name)) == bytes,
                "#{name} was replaced by a conversion that then failed"
       end
 
       refute Enum.any?(File.ls!(tmp_dir), &String.starts_with?(&1, ".splat_tools-"))
     end
 
-    # File.ls! raised straight out of a function whose contract is a tuple.
+    # The hard half, and the one the first attempt at this test never reached.
+    # A locked file passes the pre-flight — lstat reports it as an ordinary
+    # file — and fails at the rename, part way through the batch. Rolling the
+    # new files back into staging then loses the *old* ones with it, so a
+    # partially-updated asset became a missing file.
     @tag :tmp_dir
-    test "an unreadable staging directory is an error, not an exception", %{tmp_dir: tmp_dir} do
-      # A destination that is a file rather than a directory makes mkdir_p fail.
+    test "a promotion that fails part way restores what was there", %{tmp_dir: tmp_dir} do
+      unless lockable?(tmp_dir), do: raise("cannot lock files on this filesystem")
+
+      output = Path.join(tmp_dir, "meta.json")
+      assert {:ok, _} = Transform.convert(fixture("splat_sh0.ply"), output)
+
+      contents = snapshot(tmp_dir)
+
+      # Lock the file that sorts last, so earlier ones move before it fails.
+      victim = contents |> Map.keys() |> Enum.sort() |> List.last()
+      lock(Path.join(tmp_dir, victim))
+
+      result = Transform.convert(fixture("splat_sh0.ply"), output)
+      unlock(Path.join(tmp_dir, victim))
+
+      assert {:error, %{kind: :bad_output}} = result
+
+      for {name, bytes} <- contents do
+        assert File.exists?(Path.join(tmp_dir, name)), "#{name} was destroyed by a failed run"
+
+        assert File.read!(Path.join(tmp_dir, name)) == bytes,
+               "#{name} was left holding a failed run's bytes"
+      end
+
+      refute Enum.any?(File.ls!(tmp_dir), &String.starts_with?(&1, ".splat_tools-"))
+    end
+
+    # A staging directory that cannot be created is one error; one that cannot
+    # be *listed* is another, and the File.ls! -> File.ls change was about the
+    # second. The first attempt at this test only reached the first.
+    @tag :tmp_dir
+    test "a staging directory that cannot be created is an error", %{tmp_dir: tmp_dir} do
       File.write!(Path.join(tmp_dir, "wall"), "")
 
       assert {:error, %SplatTools.Error{}} =
                Transform.convert(fixture("splat_sh0.ply"), Path.join([tmp_dir, "wall", "x.sog"]))
+    end
+
+    @tag :tmp_dir
+    test "a staging directory that cannot be listed is an error", %{tmp_dir: tmp_dir} do
+      # Executable but not readable: the tool can still write into it by name,
+      # and File.ls then fails with EACCES.
+      output = Path.join(tmp_dir, "out.sog")
+
+      task =
+        Task.async(fn ->
+          Process.sleep(150)
+
+          case Enum.find(File.ls!(tmp_dir), &String.starts_with?(&1, ".splat_tools-")) do
+            nil -> :missed
+            name -> File.chmod!(Path.join(tmp_dir, name), 0o111)
+          end
+        end)
+
+      result = Transform.convert(fixture("splat_sh0.ply"), output)
+      Task.await(task, 10_000)
+
+      # Restore permissions so the tmp dir can be cleaned up.
+      for name <- File.ls!(tmp_dir), String.starts_with?(name, ".splat_tools-") do
+        File.chmod!(Path.join(tmp_dir, name), 0o755)
+      end
+
+      # Either it raced and succeeded, or it failed — but never with an
+      # exception, which is the whole point.
+      assert match?({:ok, _}, result) or match?({:error, %SplatTools.Error{}}, result)
     end
 
     @tag :tmp_dir
@@ -542,10 +614,33 @@ defmodule SplatTools.RegressionTest do
       File.write!(Path.join(leftover, "partial.sog"), "half a file")
       File.mkdir_p!(Path.join(tmp_dir, "keep-me"))
 
-      assert Transform.sweep_staging(tmp_dir) == 1
+      assert Transform.sweep_staging(tmp_dir, older_than: 0) == 1
 
       refute File.exists?(leftover)
       assert File.exists?(Path.join(tmp_dir, "keep-me"))
+    end
+
+    # A conversion of a large capture runs for minutes. A sweep with no age
+    # limit deletes the staging directory out from under one that is still
+    # going — which then fails, reporting that it wrote no file. The
+    # documentation says to run this on a schedule, so it has to be safe to.
+    @tag :tmp_dir
+    test "sweep_staging leaves a fresh directory alone", %{tmp_dir: tmp_dir} do
+      fresh = Path.join(tmp_dir, ".splat_tools-1234-9999")
+      File.mkdir_p!(fresh)
+
+      assert Transform.sweep_staging(tmp_dir) == 0
+      assert File.exists?(fresh)
+    end
+
+    # A file that merely shares the prefix is not a staging directory.
+    @tag :tmp_dir
+    test "sweep_staging does not delete a plain file", %{tmp_dir: tmp_dir} do
+      decoy = Path.join(tmp_dir, ".splat_tools-notes.txt")
+      File.write!(decoy, "important")
+
+      assert Transform.sweep_staging(tmp_dir, older_than: 0) == 0
+      assert File.read!(decoy) == "important"
     end
 
     test "sweeping a directory that does not exist is harmless" do
@@ -554,4 +649,48 @@ defmodule SplatTools.RegressionTest do
   end
 
   defp fixture(name), do: Path.join([__DIR__, "fixtures", name])
+
+  # Compared by content rather than mtime: File.stat's mtime is whole-second
+  # granularity, so two writes in the same second are indistinguishable and a
+  # replacement could pass unnoticed.
+  defp snapshot(dir) do
+    dir
+    |> File.ls!()
+    |> Enum.reject(&String.starts_with?(&1, "."))
+    |> Map.new(&{&1, File.read!(Path.join(dir, &1))})
+  end
+
+  # macOS `chflags uchg` / Linux `chattr +i` make a file unrenameable while
+  # still reporting as an ordinary file to lstat — which is exactly the shape
+  # that slips past the pre-flight and fails mid-batch.
+  defp lockable?(dir) do
+    probe = Path.join(dir, ".lock-probe")
+    File.write!(probe, "x")
+    result = lock(probe) == :ok
+    unlock(probe)
+    File.rm(probe)
+    result
+  end
+
+  defp lock(path), do: flag(path, ["uchg", path], ["+i", path])
+  defp unlock(path), do: flag(path, ["nouchg", path], ["-i", path])
+
+  defp flag(_path, chflags_args, chattr_args) do
+    cond do
+      System.find_executable("chflags") ->
+        case System.cmd("chflags", chflags_args, stderr_to_stdout: true) do
+          {_, 0} -> :ok
+          _ -> :error
+        end
+
+      System.find_executable("chattr") ->
+        case System.cmd("chattr", chattr_args, stderr_to_stdout: true) do
+          {_, 0} -> :ok
+          _ -> :error
+        end
+
+      true ->
+        :error
+    end
+  end
 end

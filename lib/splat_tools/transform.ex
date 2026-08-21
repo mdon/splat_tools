@@ -55,8 +55,12 @@ defmodule SplatTools.Transform do
   # default is generous because being killed at 95% is worse than waiting.
   @default_timeout :timer.minutes(45)
 
-  # Named so leftovers can be recognised and swept — see `sweep_staging/1`.
+  # Named so leftovers can be recognised and swept — see `sweep_staging/2`.
   @staging_prefix ".splat_tools-"
+
+  # Where a file already at the destination is kept while it is replaced,
+  # so a failed promotion can put it back.
+  @backup_name ".replaced"
 
   @doc """
   The executable this module runs.
@@ -195,34 +199,6 @@ defmodule SplatTools.Transform do
     end
   end
 
-  @doc """
-  Removes staging directories left behind in `directory`.
-
-  Output is staged through a hidden directory that is deleted when the
-  conversion ends, however it ends — except when the calling process is
-  killed outright, because no cleanup runs then. Those leftovers accumulate
-  with nothing to collect them, so call this at startup, or on a schedule, for
-  any directory conversions write into.
-
-  Returns the number of directories removed.
-
-      SplatTools.Transform.sweep_staging("priv/static/scans")
-  """
-  @spec sweep_staging(Path.t()) :: non_neg_integer()
-  def sweep_staging(directory) do
-    case File.ls(directory) do
-      {:ok, names} ->
-        names
-        |> Enum.filter(&String.starts_with?(&1, @staging_prefix))
-        |> Enum.count(fn name ->
-          match?({:ok, _}, File.rm_rf(Path.join(directory, name)))
-        end)
-
-      {:error, _reason} ->
-        0
-    end
-  end
-
   # The OS pid is in the name because `System.unique_integer/1` is node-local:
   # two releases converting into the same directory draw from the same small
   # range and pick the same numbers.
@@ -251,16 +227,17 @@ defmodule SplatTools.Transform do
   # `meta.json` conversion also emits `.webp` files beside it, and leaving
   # those in the staging directory would delete them with it.
   #
-  # Every destination is checked before anything moves, and anything already
-  # moved is put back if a later rename fails. Renaming straight through is
-  # worse than it looks: a failure half way leaves the destination holding
-  # some files from this run and some from the last one — an asset that is
-  # internally inconsistent, reported as an error, and indistinguishable from
-  # a good one on disk.
+  # Anything already at the destination is moved aside first, and put back if
+  # a later rename fails. Rolling the *new* files back into staging is not
+  # enough and is in fact worse than doing nothing: staging is deleted when
+  # the conversion ends, so a half-completed promotion that rolled back left
+  # the destination missing a file it had before the call. An asset that is
+  # merely stale is recoverable; one with a hole in it is not.
   defp promote(staging, destination, output, args) do
     with {:ok, names} <- list_staged(staging, args),
-         :ok <- check_destinations(names, destination, args) do
-      move_all(names, staging, destination, output, args)
+         :ok <- check_destinations(names, destination, args),
+         {:ok, backups} <- backup_dir(staging, args) do
+      move_all(names, staging, destination, backups, output, args)
     end
   end
 
@@ -278,8 +255,29 @@ defmodule SplatTools.Transform do
     end
   end
 
-  # A destination that is a directory, or that cannot be replaced, is the
-  # realistic way a rename fails — and it is knowable before anything moves.
+  # Inside the staging directory, so it is removed with it and a rename into
+  # or out of it stays on one filesystem.
+  defp backup_dir(staging, args) do
+    path = Path.join(staging, @backup_name)
+
+    case File.mkdir_p(path) do
+      :ok ->
+        {:ok, path}
+
+      {:error, reason} ->
+        {:error,
+         Error.new(:bad_output,
+           detail: "could not prepare for replacement: #{:file.format_error(reason)}",
+           command: command_line(args)
+         )}
+    end
+  end
+
+  # A destination that is a directory can never be replaced by a rename, and
+  # saying so before anything moves gives a far better message than the errno
+  # would. It is not the only way a rename can fail — a locked or immutable
+  # file passes this and fails later — which is why the rollback below has to
+  # be correct rather than merely present.
   defp check_destinations(names, destination, args) do
     Enum.reduce_while(names, :ok, fn name, :ok ->
       path = Path.join(destination, name)
@@ -299,28 +297,103 @@ defmodule SplatTools.Transform do
     end)
   end
 
-  defp move_all(names, staging, destination, output, args) do
-    Enum.reduce_while(names, {:ok, []}, fn name, {:ok, moved} ->
-      from = Path.join(staging, name)
-      to = Path.join(destination, name)
-
-      case File.rename(from, to) do
-        :ok -> {:cont, {:ok, [{from, to} | moved]}}
-        {:error, reason} -> {:halt, {:error, reason, moved}}
+  defp move_all(names, staging, destination, backups, output, args) do
+    names
+    |> Enum.reject(&(&1 == @backup_name))
+    |> Enum.reduce_while({:ok, []}, fn name, {:ok, done} ->
+      case promote_one(name, staging, destination, backups) do
+        :ok -> {:cont, {:ok, [name | done]}}
+        {:error, reason} -> {:halt, {:error, reason, done}}
       end
     end)
     |> case do
-      {:ok, _moved} ->
+      {:ok, _done} ->
         {:ok, output}
 
-      {:error, reason, moved} ->
-        Enum.each(moved, fn {from, to} -> File.rename(to, from) end)
+      {:error, reason, done} ->
+        Enum.each(done, &undo_one(&1, staging, destination, backups))
 
         {:error,
          Error.new(:bad_output,
            detail: "could not move the converted files into place: #{:file.format_error(reason)}",
            command: command_line(args)
          )}
+    end
+  end
+
+  # Move the existing file aside before overwriting it, so there is something
+  # to put back.
+  defp promote_one(name, staging, destination, backups) do
+    target = Path.join(destination, name)
+
+    with :ok <- stash(target, Path.join(backups, name)) do
+      File.rename(Path.join(staging, name), target)
+    end
+  end
+
+  defp stash(target, backup) do
+    if File.exists?(target), do: File.rename(target, backup), else: :ok
+  end
+
+  # Undone in the reverse of how it was done: take this run's file back out,
+  # then restore whatever was there before. Failures are ignored because there
+  # is nothing left to try, and the error already being returned is the one
+  # worth reporting.
+  defp undo_one(name, staging, destination, backups) do
+    target = Path.join(destination, name)
+    backup = Path.join(backups, name)
+
+    File.rename(target, Path.join(staging, name))
+    if File.exists?(backup), do: File.rename(backup, target)
+  end
+
+  @doc """
+  Removes staging directories left behind in `directory`.
+
+  Output is staged through a hidden directory that is deleted when the
+  conversion ends, however it ends — except when the calling process is killed
+  outright, because no cleanup runs then. Those leftovers accumulate with
+  nothing to collect them, so call this at startup, or on a schedule, for any
+  directory conversions write into.
+
+  Only directories older than `:older_than` milliseconds are removed, default
+  one hour. That is not a nicety: a conversion of a large capture runs for
+  minutes, and a sweep with no age limit deletes the staging directory out
+  from under one that is still running — which then fails, reporting that it
+  wrote no file.
+
+  Returns the number of directories removed.
+
+      SplatTools.Transform.sweep_staging("priv/static/scans")
+      SplatTools.Transform.sweep_staging("priv/static/scans", older_than: :timer.hours(6))
+  """
+  @spec sweep_staging(Path.t(), keyword()) :: non_neg_integer()
+  def sweep_staging(directory, opts \\ []) do
+    older_than = Keyword.get(opts, :older_than, :timer.hours(1))
+    cutoff = System.system_time(:second) - div(older_than, 1000)
+
+    case File.ls(directory) do
+      {:ok, names} ->
+        names
+        |> Enum.filter(&String.starts_with?(&1, @staging_prefix))
+        |> Enum.map(&Path.join(directory, &1))
+        |> Enum.filter(&stale_staging_dir?(&1, cutoff))
+        |> Enum.count(&match?({:ok, _}, File.rm_rf(&1)))
+
+      {:error, _reason} ->
+        0
+    end
+  end
+
+  # A directory, not a file that merely shares the prefix — and old enough
+  # that nothing can still be writing into it. `lstat` rather than `stat` so a
+  # symlink is judged on itself and never followed into someone else's tree.
+  defp stale_staging_dir?(path, cutoff) do
+    case File.lstat(path, time: :posix) do
+      # Inclusive, so `older_than: 0` means "everything" rather than
+      # "everything except what was made this second".
+      {:ok, %{type: :directory, mtime: mtime}} -> mtime <= cutoff
+      _otherwise -> false
     end
   end
 
@@ -527,7 +600,10 @@ defmodule SplatTools.Transform do
     length = stop - start + 1
 
     if length > budget do
-      nil
+      # Skipped, not abandoned. Candidates are largest-first, so an oversized
+      # one at the front is exactly when the payload is still behind it —
+      # returning nil there loses a value that was present and affordable.
+      decode_within_budget(rest, output, budget)
     else
       case output |> binary_part(start, length) |> Jason.decode() do
         {:ok, decoded} -> decoded
@@ -633,6 +709,22 @@ defmodule SplatTools.Transform do
         :stderr_to_stdout,
         args: args
       ])
+
+    # Unlinked immediately. `Port.open/2` links, and a caller that traps exits
+    # — a GenServer or an Oban worker, which is most of them — then receives
+    # `{:EXIT, port, :normal}` after an ordinary successful run, where it
+    # surfaces later as an unexplained `handle_info`.
+    #
+    # Draining the mailbox afterwards is not enough: the exit status and the
+    # link signal are delivered separately, so the process can wake on the
+    # status and drain before the signal has arrived. Measured, that still
+    # leaked on about one run in a hundred. Not linking in the first place is
+    # the only version without a race.
+    #
+    # Nothing is lost by it: the port's fate is already reported through
+    # `:exit_status`, and the timeout below owns the case where it says
+    # nothing at all.
+    Process.unlink(port)
 
     deadline = deadline_for(timeout)
 
