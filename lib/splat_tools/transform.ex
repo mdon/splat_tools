@@ -81,10 +81,31 @@ defmodule SplatTools.Transform do
 
     # A configured path with a separator is meant literally, not looked up on
     # PATH — which is the whole point of pointing at ./node_modules/.bin.
+    #
+    # It must be *executable*, not merely present. `File.regular?/1` says yes
+    # to a file whose executable bit is gone — which happens to anything that
+    # has been through a zip, or copied by a tool that does not preserve
+    # modes. `available?/0` then reported the tool as ready and every call
+    # raised :eacces out of a function that promises an error tuple.
+    #
+    # `System.find_executable/1` already applies this test on the PATH branch,
+    # so this only brings the configured branch in line with it.
     if String.contains?(name, "/") do
-      if File.regular?(name), do: Path.expand(name)
+      if executable_file?(name), do: Path.expand(name)
     else
       System.find_executable(name)
+    end
+  end
+
+  # Any of the three execute bits — the process may be the owner, in the
+  # group, or neither, and guessing which is more work than letting the
+  # attempt fail informatively.
+  @execute_bits 0o111
+
+  defp executable_file?(path) do
+    case File.stat(path) do
+      {:ok, %{type: :regular, mode: mode}} -> Bitwise.band(mode, @execute_bits) != 0
+      _otherwise -> false
     end
   end
 

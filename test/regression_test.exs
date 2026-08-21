@@ -401,6 +401,54 @@ defmodule SplatTools.RegressionTest do
   end
 
   # Defects the SECOND fix round introduced, or claimed to fix and did not.
+  # Outstanding from an earlier round, found live in the published 0.1.0.
+  describe "a configured executable that is not executable" do
+    setup do
+      dir = Path.join(System.tmp_dir!(), "exe#{System.unique_integer([:positive])}")
+      File.mkdir_p!(dir)
+      on_exit(fn -> File.rm_rf!(dir) end)
+      on_exit(fn -> Application.delete_env(:splat_tools, :executable) end)
+      {:ok, dir: dir}
+    end
+
+    # File.regular? says yes to a file whose executable bit is gone — which
+    # happens to anything that has been through a zip, or copied by a tool
+    # that does not preserve modes. available?/0 then reported the tool as
+    # ready and every call raised :eacces out of a function whose spec
+    # promises an error tuple.
+    test "is not reported as available", %{dir: dir} do
+      tool = Path.join(dir, "splat-transform")
+      File.write!(tool, "#!/bin/sh\necho hi\n")
+      File.chmod!(tool, 0o644)
+
+      Application.put_env(:splat_tools, :executable, tool)
+
+      refute Transform.available?()
+    end
+
+    test "produces an error tuple rather than raising", %{dir: dir} do
+      tool = Path.join(dir, "splat-transform")
+      File.write!(tool, "#!/bin/sh\necho hi\n")
+      File.chmod!(tool, 0o644)
+
+      Application.put_env(:splat_tools, :executable, tool)
+
+      assert {:error, %{kind: :tool_missing}} = Transform.run(["--version"])
+      assert {:error, %{kind: :tool_missing}} = Transform.version()
+    end
+
+    test "an executable one still works", %{dir: dir} do
+      tool = Path.join(dir, "splat-transform")
+      File.write!(tool, "#!/bin/sh\necho 'v9.9.9'\n")
+      File.chmod!(tool, 0o755)
+
+      Application.put_env(:splat_tools, :executable, tool)
+
+      assert Transform.available?()
+      assert {:ok, "9.9.9"} = Transform.version()
+    end
+  end
+
   describe "third-pass regressions" do
     setup do
       Application.put_env(:splat_tools, :executable, "/bin/sh")
