@@ -341,15 +341,16 @@ defmodule SplatTools.Transform do
     |> Enum.reduce_while({:ok, []}, fn name, {:ok, done} ->
       case promote_one(name, staging, destination, backups) do
         :ok -> {:cont, {:ok, [name | done]}}
-        {:error, reason} -> {:halt, {:error, reason, done}}
+        {:error, reason} -> {:halt, {:error, reason, name, done}}
       end
     end)
     |> case do
       {:ok, _done} ->
         {:ok, output}
 
-      {:error, reason, done} ->
+      {:error, reason, failed, done} ->
         Enum.each(done, &undo_one(&1, staging, destination, backups))
+        restore_backup(failed, destination, backups)
 
         {:error,
          Error.new(:bad_output,
@@ -357,6 +358,23 @@ defmodule SplatTools.Transform do
            command: command_line(args)
          )}
     end
+  end
+
+  # The FAILING name is its own case, and the first version of this rollback
+  # forgot it entirely: it undid `done` — which by construction excludes the
+  # name that failed — so when the stash had succeeded and the forward rename
+  # then failed, the original sat stranded in the staging directory's backup
+  # folder, and the `after` block's rm_rf destroyed it. A failure that
+  # *removed* a pre-existing file, silently.
+  #
+  # A full undo_one would be wrong here: when the *stash* was what failed, the
+  # target still holds the original, and undo's first move would hand it to
+  # the rm_rf. Restoring the backup alone is right in both shapes — no backup
+  # means the original never moved (rename fails ENOENT, ignored); a backup
+  # means the target is empty and the original goes back.
+  defp restore_backup(name, destination, backups) do
+    _ = File.rename(Path.join(backups, name), Path.join(destination, name))
+    :ok
   end
 
   # Move the existing file aside before overwriting it, so there is something
@@ -369,8 +387,17 @@ defmodule SplatTools.Transform do
     end
   end
 
+  # Renames unconditionally and treats "nothing there" as already stashed.
+  # The previous guard was `File.exists?/1`, which follows symlinks — so a
+  # dangling link at the destination counted as absent, was never stashed,
+  # and a rollback could not put it back. rename/2 operates on the link
+  # itself, so this handles files and links alike.
   defp stash(target, backup) do
-    if File.exists?(target), do: File.rename(target, backup), else: :ok
+    case File.rename(target, backup) do
+      :ok -> :ok
+      {:error, :enoent} -> :ok
+      {:error, _reason} = error -> error
+    end
   end
 
   # Undone in the reverse of how it was done: take this run's file back out,
@@ -379,10 +406,13 @@ defmodule SplatTools.Transform do
   # worth reporting.
   defp undo_one(name, staging, destination, backups) do
     target = Path.join(destination, name)
-    backup = Path.join(backups, name)
 
-    File.rename(target, Path.join(staging, name))
-    if File.exists?(backup), do: File.rename(backup, target)
+    _ = File.rename(target, Path.join(staging, name))
+    # Unconditional for the same symlink reason as stash/2: a stashed
+    # relative link dangles from the backup directory, so File.exists? said
+    # false and the restore was skipped. ENOENT (no backup) is simply ignored.
+    _ = File.rename(Path.join(backups, name), target)
+    :ok
   end
 
   @doc """

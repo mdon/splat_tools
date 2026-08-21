@@ -401,6 +401,98 @@ defmodule SplatTools.RegressionTest do
   end
 
   # Defects the SECOND fix round introduced, or claimed to fix and did not.
+  # Found by the review round covering the previously-unreviewed promote
+  # rewrite, live in published 0.1.0 and 0.1.1.
+  describe "the failing file in a promotion" do
+    setup do
+      dir = Path.join(System.tmp_dir!(), "fp#{System.unique_integer([:positive])}")
+      File.mkdir_p!(dir)
+
+      on_exit(fn ->
+        # Anything left immutable would make rm_rf fail silently.
+        System.cmd("sh", [
+          "-c",
+          "find #{dir} -flags +uchg -exec chflags nouchg {} + 2>/dev/null; true"
+        ])
+
+        File.rm_rf!(dir)
+        Application.delete_env(:splat_tools, :executable)
+      end)
+
+      {:ok, dir: dir}
+    end
+
+    # A fake converter that writes its outputs and then makes one of its OWN
+    # staged files immutable, so the stash of the target succeeds and the
+    # forward rename then fails — the shape whose rollback forgot the failing
+    # name: its original sat in staging's backup folder and the rm_rf
+    # destroyed it. A failed conversion that silently REMOVED a pre-existing
+    # destination file.
+    test "a failed forward rename does not destroy the file's original", %{dir: dir} do
+      File.write!(Path.join(dir, "meta.json"), "META-ORIGINAL")
+      File.write!(Path.join(dir, "side.webp"), "SIDE-ORIGINAL")
+      input = Path.join(dir, "in.ply")
+      File.write!(input, "x")
+
+      fake = Path.join(dir, "fake-converter")
+
+      File.write!(fake, """
+      #!/bin/sh
+      for last; do :; done
+      staging_dir=$(dirname "$last")
+      echo new-meta > "$last"
+      echo new-side > "$staging_dir/side.webp"
+      chflags uchg "$staging_dir/side.webp"
+      exit 0
+      """)
+
+      File.chmod!(fake, 0o755)
+      Application.put_env(:splat_tools, :executable, fake)
+
+      assert {:error, %{kind: :bad_output}} =
+               Transform.convert(input, Path.join(dir, "meta.json"))
+
+      assert File.read!(Path.join(dir, "meta.json")) == "META-ORIGINAL"
+
+      assert File.exists?(Path.join(dir, "side.webp")),
+             "the failing file's original was destroyed by the rollback"
+
+      assert File.read!(Path.join(dir, "side.webp")) == "SIDE-ORIGINAL"
+    end
+
+    # File.exists? follows symlinks, so a dangling link at a destination name
+    # was "absent" — never stashed, unrestorable. stash and undo now rename
+    # unconditionally, which operates on the link itself.
+    test "a dangling symlink at the destination survives a rollback", %{dir: dir} do
+      File.ln_s!("does-not-exist-target", Path.join(dir, "meta.json"))
+      File.write!(Path.join(dir, "side.webp"), "SIDE-ORIGINAL")
+      input = Path.join(dir, "in.ply")
+      File.write!(input, "x")
+
+      fake = Path.join(dir, "fake-converter")
+
+      File.write!(fake, """
+      #!/bin/sh
+      for last; do :; done
+      staging_dir=$(dirname "$last")
+      echo new-meta > "$last"
+      echo new-side > "$staging_dir/side.webp"
+      chflags uchg "$staging_dir/side.webp"
+      exit 0
+      """)
+
+      File.chmod!(fake, 0o755)
+      Application.put_env(:splat_tools, :executable, fake)
+
+      assert {:error, _} = Transform.convert(input, Path.join(dir, "meta.json"))
+
+      # The dangling link was stashed and put back — judged with lstat, since
+      # exists? is exactly the wrong question for it.
+      assert {:ok, %{type: :symlink}} = File.lstat(Path.join(dir, "meta.json"))
+      assert File.read!(Path.join(dir, "side.webp")) == "SIDE-ORIGINAL"
+    end
+  end
+
   # Outstanding from an earlier round, found live in the published 0.1.0.
   describe "a configured executable that is not executable" do
     setup do

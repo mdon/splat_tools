@@ -4,6 +4,27 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-08-22
+
+Found by the review round covering the promote rewrite, which had shipped
+without one — the only fix round of this package that ever did.
+
+### Fixed
+
+- **A failed promotion could destroy the failing file's original.** The
+  rollback restored every file that had already moved — and forgot the one
+  that failed. When its stash had succeeded and the forward rename then
+  failed (an immutable staged file, an I/O error, the staging sweeper firing
+  mid-promote), the original sat in the staging directory's backup folder,
+  and the cleanup deleted it with the rest: a failed conversion that silently
+  *removed* a pre-existing destination file. The failing name's backup is now
+  restored too — and only the backup, since a full undo would hand a
+  still-intact original to the cleanup when the stash was what failed.
+- **A dangling symlink at a destination name was never stashed.**
+  `File.exists?/1` follows links, so it counted as absent, and a rollback
+  could not put it back. `stash` and `undo` now rename unconditionally and
+  ignore only ENOENT, which operates on the link itself.
+
 ## [0.1.1] - 2026-08-21
 
 ### Fixed
