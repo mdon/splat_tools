@@ -90,10 +90,27 @@ defmodule SplatTools.Transform do
     #
     # `System.find_executable/1` already applies this test on the PATH branch,
     # so this only brings the configured branch in line with it.
-    if String.contains?(name, "/") do
-      if executable_file?(name), do: Path.expand(name)
-    else
-      System.find_executable(name)
+    cond do
+      not is_binary(name) -> nil
+      String.contains?(name, "/") -> if executable_file?(name), do: Path.expand(name)
+      true -> System.find_executable(name)
+    end
+  end
+
+  # A configured path that exists but cannot be executed is a different
+  # problem from one that is absent, and "install it with npm" is unhelpful
+  # advice for a file that is already sitting there.
+  defp missing_detail(name) do
+    cond do
+      not is_binary(name) ->
+        ":executable must be a string, got #{inspect(name)}"
+
+      String.contains?(name, "/") and File.exists?(name) ->
+        "#{name} exists but is not executable — try: chmod +x #{name}"
+
+      true ->
+        "looked for #{inspect(name)} — install it with: " <>
+          "npm install -g @playcanvas/splat-transform (needs Node 22+)"
     end
   end
 
@@ -706,12 +723,7 @@ defmodule SplatTools.Transform do
   def run(args, opts \\ []) do
     case resolve_executable() do
       nil ->
-        {:error,
-         Error.new(:tool_missing,
-           detail:
-             "looked for #{inspect(executable())} — install it with: " <>
-               "npm install -g @playcanvas/splat-transform (needs Node 22+)"
-         )}
+        {:error, Error.new(:tool_missing, detail: missing_detail(executable()))}
 
       path ->
         execute(path, args, Keyword.get(opts, :timeout, @default_timeout))

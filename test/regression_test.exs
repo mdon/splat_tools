@@ -437,6 +437,59 @@ defmodule SplatTools.RegressionTest do
       assert {:error, %{kind: :tool_missing}} = Transform.version()
     end
 
+    # The documented value for :executable is "./node_modules/.bin/
+    # splat-transform", which npm creates as a **symlink**. File.stat/1
+    # follows links and File.lstat/1 does not, so a later "hardening" to
+    # lstat would leave this suite green while breaking the one use case the
+    # option exists for.
+    test "an npm-style bin symlink resolves", %{dir: dir} do
+      real = Path.join(dir, "cli.js")
+      File.write!(real, "#!/bin/sh\necho 'v9.9.9'\n")
+      File.chmod!(real, 0o755)
+
+      bin = Path.join(dir, "splat-transform")
+      File.ln_s!(real, bin)
+
+      Application.put_env(:splat_tools, :executable, bin)
+
+      assert Transform.available?()
+      assert {:ok, "9.9.9"} = Transform.version()
+    end
+
+    test "a symlink to a non-executable target is refused", %{dir: dir} do
+      real = Path.join(dir, "cli.js")
+      File.write!(real, "#!/bin/sh\necho hi\n")
+      File.chmod!(real, 0o644)
+
+      bin = Path.join(dir, "splat-transform")
+      File.ln_s!(real, bin)
+
+      Application.put_env(:splat_tools, :executable, bin)
+
+      refute Transform.available?()
+    end
+
+    test "the error says to chmod, not to reinstall", %{dir: dir} do
+      tool = Path.join(dir, "splat-transform")
+      File.write!(tool, "#!/bin/sh\necho hi\n")
+      File.chmod!(tool, 0o644)
+
+      Application.put_env(:splat_tools, :executable, tool)
+
+      assert {:error, error} = Transform.version()
+      message = Exception.message(error)
+
+      assert message =~ "chmod +x"
+      refute message =~ "npm install"
+    end
+
+    test "a nil executable is an error, not a FunctionClauseError" do
+      Application.put_env(:splat_tools, :executable, nil)
+
+      refute Transform.available?()
+      assert {:error, %{kind: :tool_missing}} = Transform.version()
+    end
+
     test "an executable one still works", %{dir: dir} do
       tool = Path.join(dir, "splat-transform")
       File.write!(tool, "#!/bin/sh\necho 'v9.9.9'\n")

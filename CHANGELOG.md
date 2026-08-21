@@ -4,7 +4,7 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.1.1] - 2026-08-21
 
 ### Fixed
 
@@ -14,7 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a tool that does not preserve modes. `available?/0` then said the tool was
   ready and `run/2` and `version/0` raised `:eacces` out of functions whose
   specs promise an error tuple. The PATH branch already applied this test via
-  `System.find_executable/1`; the configured branch now matches it.
+  `System.find_executable/1`; the configured branch now matches it — the same
+  `type=regular` and `band 8#111` test OTP itself uses in `os.erl`.
+- The error for a file that exists but cannot be executed said to reinstall
+  with npm. The fix is `chmod +x`, and it now says so.
+- `config :splat_tools, executable: nil` raised a `FunctionClauseError` out of
+  `available?/0` rather than reporting the tool as missing.
 
 ## [0.1.0] - 2026-08-21
 
