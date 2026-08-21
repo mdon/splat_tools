@@ -464,8 +464,14 @@ defmodule SplatTools.RegressionTest do
     # was "absent" — never stashed, unrestorable. stash and undo now rename
     # unconditionally, which operates on the link itself.
     test "a dangling symlink at the destination survives a rollback", %{dir: dir} do
-      File.ln_s!("does-not-exist-target", Path.join(dir, "meta.json"))
-      File.write!(Path.join(dir, "side.webp"), "SIDE-ORIGINAL")
+      # Role assignment matters, and the first version of this test got it
+      # backwards: APFS lists side.webp before meta.json, so making the SIDE
+      # file the immutable one failed the batch before the symlinked name was
+      # ever touched — and the test passed with the File.exists? guards
+      # reverted, pinning nothing. The immutable file must be the one that
+      # sorts LAST on this filesystem, so the symlinked name is stashed (and
+      # must be restored) before the failure lands.
+      File.ln_s!("does-not-exist-target", Path.join(dir, "side.webp"))
       input = Path.join(dir, "in.ply")
       File.write!(input, "x")
 
@@ -477,7 +483,7 @@ defmodule SplatTools.RegressionTest do
       staging_dir=$(dirname "$last")
       echo new-meta > "$last"
       echo new-side > "$staging_dir/side.webp"
-      chflags uchg "$staging_dir/side.webp"
+      chflags uchg "$last"
       exit 0
       """)
 
@@ -486,10 +492,11 @@ defmodule SplatTools.RegressionTest do
 
       assert {:error, _} = Transform.convert(input, Path.join(dir, "meta.json"))
 
-      # The dangling link was stashed and put back — judged with lstat, since
-      # exists? is exactly the wrong question for it.
-      assert {:ok, %{type: :symlink}} = File.lstat(Path.join(dir, "meta.json"))
-      assert File.read!(Path.join(dir, "side.webp")) == "SIDE-ORIGINAL"
+      # The dangling link was stashed, then put back when the batch rolled
+      # back — judged with lstat, since exists? is exactly the wrong question
+      # for a dangling link.
+      assert {:ok, %{type: :symlink}} = File.lstat(Path.join(dir, "side.webp"))
+      assert File.read_link!(Path.join(dir, "side.webp")) == "does-not-exist-target"
     end
   end
 
