@@ -19,6 +19,7 @@ defmodule SplatTools.Error do
     * `:timeout` — the external tool exceeded its time budget
     * `:bad_output` — the tool succeeded but produced nothing usable
     * `:no_geometry` — the file has no points to measure or frame
+    * `:bad_option` — an option was outside the range it is defined for
   """
   @type kind ::
           :tool_missing
@@ -28,6 +29,7 @@ defmodule SplatTools.Error do
           | :timeout
           | :bad_output
           | :no_geometry
+          | :bad_option
 
   @type t :: %__MODULE__{
           kind: kind(),
@@ -75,6 +77,7 @@ defmodule SplatTools.Error do
   defp describe(:timeout), do: "splat-transform timed out:"
   defp describe(:bad_output), do: "splat-transform produced unusable output:"
   defp describe(:no_geometry), do: "nothing to measure:"
+  defp describe(:bad_option), do: "invalid option:"
 
   defp command_line(%{command: nil}), do: nil
   defp command_line(%{command: command}), do: "\n  command: #{command}"

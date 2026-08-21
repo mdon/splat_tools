@@ -19,7 +19,7 @@ end
 {:ok, asset} = SplatTools.prepare("capture.ply", "priv/static/scans")
 
 asset.sog          #=> "priv/static/scans/capture.sog"
-asset.splat_count  #=> 1_284_331
+asset.source_splat_count  #=> 1_284_331
 asset.sh_bands     #=> 3
 asset.camera       #=> %{position: {…}, target: {…}, fov: 50.0}
 asset.source_bytes #=> 318_513_920

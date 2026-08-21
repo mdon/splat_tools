@@ -25,42 +25,63 @@ defmodule SplatTools.TransformTest do
   describe "guards" do
     test "a preview path that is not .webp is rejected before running anything" do
       for bad <- ["out.png", "out.jpg", "out"] do
-        assert_raise ArgumentError, ~r/\.webp/, fn ->
-          Transform.render_preview("in.ply", bad)
-        end
+        assert {:error, %{kind: :bad_option} = error} = Transform.render_preview("in.ply", bad)
+        assert Exception.message(error) =~ ".webp", "#{bad} was not rejected for its extension"
       end
     end
 
     test "a .webp path passes the extension guard" do
       # It may still fail for other reasons; the guard itself must not fire.
-      result =
-        try do
-          Transform.render_preview("nonexistent.ply", "/tmp/out.webp")
-        rescue
-          ArgumentError -> :guard_fired
-        end
+      result = Transform.render_preview("nonexistent.ply", "/tmp/out.webp")
 
-      refute result == :guard_fired
+      refute match?({:error, %{kind: :bad_option}}, result)
     end
 
     test "an SH band count outside 0..3 is rejected" do
       for bad <- [-1, 4, 9, :all, "2"] do
-        assert_raise ArgumentError, ~r/0\.\.3/, fn ->
-          Transform.convert("in.ply", "out.sog", sh_bands: bad)
-        end
+        assert {:error, %{kind: :bad_option} = error} =
+                 Transform.convert("in.ply", "out.sog", sh_bands: bad)
+
+        assert Exception.message(error) =~ "0..3", "sh_bands: #{inspect(bad)}"
       end
     end
 
     test "a valid SH band count passes the guard" do
       for good <- 0..3 do
-        result =
-          try do
-            Transform.convert("nonexistent.ply", "/tmp/x.sog", sh_bands: good)
-          rescue
-            ArgumentError -> :guard_fired
-          end
+        result = Transform.convert("nonexistent.ply", "/tmp/x.sog", sh_bands: good)
 
-        refute result == :guard_fired, "sh_bands: #{good}"
+        refute match?({:error, %{kind: :bad_option}}, result), "sh_bands: #{good}"
+      end
+    end
+
+    # A path starting with a dash is indistinguishable from a flag once it is
+    # in argv, and splat-transform has no `--` separator. The realistic damage
+    # is an argument the tool consumes as a flag, so it exits zero having
+    # written nothing at all.
+    test "a path that would be read as a flag is refused" do
+      assert {:error, %{kind: :bad_option}} = Transform.convert("--version", "out.sog")
+      assert {:error, %{kind: :bad_option}} = Transform.convert("in.ply", "--help")
+      assert {:error, %{kind: :bad_option}} = Transform.stats("--version")
+    end
+
+    test "an invalid resolution is refused" do
+      for bad <- [{0, 100}, {-1, 5}, {100.5, 50}, "1024x576", nil] do
+        assert {:error, %{kind: :bad_option}} =
+                 Transform.render_preview("in.ply", "out.webp", resolution: bad),
+               "resolution #{inspect(bad)} was accepted"
+      end
+    end
+  end
+
+  describe "reporting the command that failed" do
+    # error_test.exs asserts the command "can be re-run", and an unquoted path
+    # with a space in it is two arguments when it is read back.
+    test "arguments needing quoting are quoted" do
+      assert {:error, error} = Transform.convert("/no/such file.ply", "/tmp/o.sog")
+
+      case error.command do
+        nil -> :ok
+        command -> assert command =~ "'/no/such file.ply'"
       end
     end
   end
@@ -102,37 +123,66 @@ defmodule SplatTools.TransformTest do
 
   describe "extracting JSON from decorated output" do
     # The payload sits between a version banner and a summary line, so it is
-    # neither at the start of the output nor at the end.
+    # neither at the start of the output nor at the end. The result is the
+    # decoded value, because handing back a substring only moves the parse to
+    # the caller.
     test "finds the object between a banner and a trailing summary" do
       output =
         ~s(splat-transform v3.3.0\n{"numGaussians": 4}\n  \u00b7 4 gaussians\ndone in 0.008s)
 
-      assert Transform.extract_json(output) == ~s({"numGaussians": 4})
+      assert Transform.extract_json(output) == %{"numGaussians" => 4}
     end
 
     test "handles nested objects" do
       output = ~s(banner\n{"a": {"b": {"c": 1}}}\ntrailing)
-      assert Transform.extract_json(output) == ~s({"a": {"b": {"c": 1}}})
+      assert Transform.extract_json(output) == %{"a" => %{"b" => %{"c" => 1}}}
     end
 
     # Counting braces rather than searching for the last one is what makes
     # this safe: a brace inside a string value must not end the scan.
     test "a brace inside a string value does not end the scan" do
       output = ~s(banner\n{"note": "a } brace", "n": 1}\ntrailing)
-      assert Transform.extract_json(output) == ~s({"note": "a } brace", "n": 1})
+      assert Transform.extract_json(output) == %{"note" => "a } brace", "n" => 1}
     end
 
     test "an escaped quote does not end the string" do
       output = ~s(banner\n{"note": "say \\"} hi", "n": 1}\ntrailing)
-      assert Transform.extract_json(output) =~ ~s("n": 1)
+      assert Transform.extract_json(output) == %{"note" => "say \"} hi", "n" => 1}
     end
 
-    test "output with no object yields nil" do
+    # A brace-looking fragment in the banner is not JSON, and taking the first
+    # `{` in the output returns it instead of the payload.
+    test "a brace in the banner is skipped in favour of the real payload" do
+      output = ~s(splat-transform {v1.2}\n{"numGaussians": 4}\ndone)
+
+      assert Transform.extract_json(output) == %{"numGaussians" => 4}
+    end
+
+    test "a top-level array is returned whole, not just its first element" do
+      output = ~s(banner\n[{"a": 1}, {"b": 2}]\ndone)
+
+      assert Transform.extract_json(output) == [%{"a" => 1}, %{"b" => 2}]
+    end
+
+    # An empty object parses, so a debug line containing one is a valid
+    # candidate — and picking it over the real payload is a silent wrong
+    # answer rather than a noisy failure.
+    test "a larger valid payload wins over an empty object earlier in the output" do
+      output = ~s(debug options {}\n{"numGaussians": 4}\ndone)
+
+      assert Transform.extract_json(output) == %{"numGaussians" => 4}
+    end
+
+    test "output with no JSON yields nil" do
       assert Transform.extract_json("splat-transform v3.3.0\nno json here") == nil
     end
 
     test "an unterminated object yields nil rather than a partial string" do
       assert Transform.extract_json(~s(banner\n{"a": 1)) == nil
+    end
+
+    test "a balanced but invalid object yields nil" do
+      assert Transform.extract_json(~s(banner\n{not json at all}\ndone)) == nil
     end
   end
 end

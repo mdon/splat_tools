@@ -169,15 +169,29 @@ defmodule SplatToolsTest do
 
     test "the camera looks at the centre of the bounds" do
       bounds = %{x: {-10.0, 10.0}, y: {0.0, 4.0}, z: {-10.0, 10.0}}
-      camera = Camera.from_bounds(bounds)
+      assert {:ok, camera} = Camera.from_bounds(bounds)
 
       assert camera.target == {0.0, 2.0, 0.0}
       assert camera.fov == 50.0
     end
 
+    # The limiting ray is tangent to the bounding sphere, so the distance is
+    # r/sin(half_fov). Solving with tan instead puts the camera closer than
+    # the sphere's own tangent line and clips the scene — which the default
+    # margin hides, so this checks with the margin turned off.
+    test "the camera sits far enough back to see the whole scene, with no margin" do
+      bounds = %{x: {-1.0, 1.0}, y: {-1.0, 1.0}, z: {-1.0, 1.0}}
+      assert {:ok, camera} = Camera.from_bounds(bounds, margin: 0.0, elevation: 0.0)
+
+      radius = :math.sqrt(3 * 2 * 2) / 2
+      half_fov = 50.0 * :math.pi() / 360.0
+
+      assert distance_from_origin(camera.position) >= radius / :math.sin(half_fov)
+    end
+
     test "the camera sits far enough back to see the whole scene" do
       bounds = %{x: {-10.0, 10.0}, y: {-10.0, 10.0}, z: {-10.0, 10.0}}
-      camera = Camera.from_bounds(bounds)
+      assert {:ok, camera} = Camera.from_bounds(bounds)
 
       {px, _py, pz} = camera.position
       radius = :math.sqrt(3 * 20 * 20) / 2
@@ -189,20 +203,52 @@ defmodule SplatToolsTest do
     test "a wider field of view lets the camera sit closer" do
       bounds = %{x: {-10.0, 10.0}, y: {-10.0, 10.0}, z: {-10.0, 10.0}}
 
-      narrow = Camera.from_bounds(bounds, fov: 20.0)
-      wide = Camera.from_bounds(bounds, fov: 90.0)
+      assert {:ok, narrow} = Camera.from_bounds(bounds, fov: 20.0)
+      assert {:ok, wide} = Camera.from_bounds(bounds, fov: 90.0)
 
       assert distance_from_origin(wide.position) < distance_from_origin(narrow.position)
     end
 
-    # A single point, or a perfectly flat plane, has zero radius — which would
-    # put the camera exactly on its target and render nothing.
-    test "a degenerate scene still produces a usable camera" do
+    # Every splat stacked on one coordinate has zero radius, which would put
+    # the camera exactly on its target and render nothing. (A flat plane is
+    # not this case — two nonzero spans give it a real radius.)
+    test "a scene with no extent still produces a usable camera" do
       bounds = %{x: {5.0, 5.0}, y: {5.0, 5.0}, z: {5.0, 5.0}}
-      camera = Camera.from_bounds(bounds)
+      assert {:ok, camera} = Camera.from_bounds(bounds)
 
       assert camera.target == {5.0, 5.0, 5.0}
       refute camera.position == camera.target
+    end
+
+    test "a flat plane is framed by its real radius, not the degenerate fallback" do
+      bounds = %{x: {-50.0, 50.0}, y: {0.0, 0.0}, z: {-50.0, 50.0}}
+      assert {:ok, camera} = Camera.from_bounds(bounds)
+
+      assert distance_from_origin(camera.position) > 50.0
+    end
+
+    # An inverted percentile silently returned a low above the high, and a
+    # negative one returned nil and crashed several frames later.
+    test "a percentile outside [0.0, 0.5) is refused" do
+      columns = %{
+        "x" => <<1.0::little-float-32>>,
+        "y" => <<1.0::little-float-32>>,
+        "z" => <<1.0::little-float-32>>
+      }
+
+      for bad <- [0.5, 0.6, 1.0, -0.01, :half, nil] do
+        assert {:error, %{kind: :bad_option}} = Camera.bounds(columns, percentile: bad),
+               "percentile #{inspect(bad)} was accepted"
+      end
+    end
+
+    test "a field of view outside (0, 180) is refused" do
+      bounds = %{x: {0.0, 1.0}, y: {0.0, 1.0}, z: {0.0, 1.0}}
+
+      for bad <- [0.0, -10.0, 180.0, 200.0, "50"] do
+        assert {:error, %{kind: :bad_option}} = Camera.from_bounds(bounds, fov: bad),
+               "fov #{inspect(bad)} was accepted"
+      end
     end
 
     test "formats a position the way splat-transform expects" do
@@ -233,15 +279,17 @@ defmodule SplatToolsTest do
     test "rejects a preview path that is not .webp" do
       # splat-transform writes no other image format, so failing here beats
       # failing minutes later inside the tool.
-      assert_raise ArgumentError, ~r/\.webp/, fn ->
-        Transform.render_preview("in.ply", "out.png")
-      end
+      assert {:error, %{kind: :bad_option} = error} =
+               Transform.render_preview("in.ply", "out.png")
+
+      assert Exception.message(error) =~ ".webp"
     end
 
     test "rejects an out-of-range SH band count at the call site" do
-      assert_raise ArgumentError, ~r/0\.\.3/, fn ->
-        Transform.convert("in.ply", "out.sog", sh_bands: 9)
-      end
+      assert {:error, %{kind: :bad_option} = error} =
+               Transform.convert("in.ply", "out.sog", sh_bands: 9)
+
+      assert Exception.message(error) =~ "0..3"
     end
   end
 

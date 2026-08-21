@@ -8,6 +8,74 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Initial release.
 
+### Fixed — first review pass
+
+Found by an external review panel and verified against the real converter
+before acting; roughly a third of what the panel reported turned out to be
+wrong, so each item below was reproduced first.
+
+- **A stale file at the destination was accepted as fresh output.** A zero
+  exit status is not proof that an invocation wrote anything — given an
+  argument it reads as a flag, the tool prints something and exits zero
+  without touching its input — so a file left by an earlier run was reported
+  as this run's result. Output is now staged through a uniquely named
+  temporary sibling and renamed into place.
+- **A second conversion to the same path always failed.** `splat-transform`
+  refuses to overwrite, so any retry was permanently poisoned by its own first
+  attempt's output. Staging fixes this too.
+- **A timed-out conversion left the converter running.** `Task.shutdown/2`
+  only kills the process doing the waiting; the child kept its CPU and kept
+  writing. The command now runs under a `Port`, so the OS process can actually
+  be signalled — and, incidentally, a crash in the runner no longer takes its
+  caller down with it, which the linked `Task` did.
+- **`prepare/3` silently discarded every camera option.** `:percentile`,
+  `:fov`, `:margin` and `:elevation` were accepted and dropped on the floor.
+- **The framing distance used `tan` where the geometry needs `sin`.** The
+  limiting ray is tangent to the bounding sphere, so `d = r / sin(θ)`. The
+  camera sat closer than the tangent line and clipped the scene — masked by
+  the default margin, visible at `margin: 0.0` or a wide field of view.
+- **The derived field of view was computed and never sent to the renderer.**
+  The camera was solved for 50° and rendered at the tool's default 60°.
+- **`:percentile` and `:fov` were unvalidated.** A percentile at or above 0.5
+  returned a low above its high; a negative one returned `nil` and raised
+  several frames later; `fov: 0.0` divided by zero and `fov: 200.0` placed the
+  camera inside the scene.
+- **Non-finite values were filtered per column, not per row.** `--filter-nan`
+  drops whole splats, so a row of `{NaN, 1.0e9, 0.0}` was absent from the
+  converted file while still contributing its enormous `y` to the bounds, and
+  the camera framed geometry that was not there.
+- **The splat classifier counted property prefixes.** `scale_cat`,
+  `scale_dog`, `scale_eel` satisfied the scale requirement, and a file with
+  float64 positions was admitted and then decoded as float32 pairs, producing
+  bounds that were wrong without looking wrong. Names are now matched exactly
+  and positions must be float32.
+- **`:name` could escape the output directory.** `name: "../../elsewhere"`
+  wrote outside the directory the caller named.
+- **A failed preview left the converted file behind**, so the next attempt was
+  a retry over a previous run's output.
+- **`extract_json/1` took the first `{` anywhere in the output**, which found
+  the banner's decoration rather than the payload, and returned only the first
+  element of a top-level array. It now tries every balanced candidate and
+  returns the largest that actually parses — decoded, rather than as a
+  substring for the caller to parse again.
+- **The reported command could not be re-run.** Arguments were joined
+  unquoted, so a path containing a space came back as two arguments.
+- **A preview was rendered from the source PLY**, meeting the dirty data the
+  conversion had just cleaned. It now renders from the converted file.
+- Column extraction now asks `ply` for only the three position properties
+  rather than decoding all sixty and discarding fifty-seven.
+
+### Changed
+
+- `Camera.from_bounds/2` returns `{:ok, camera}` rather than a bare camera,
+  and out-of-range options return `{:error, %SplatTools.Error{}}` rather than
+  raising — the package now has one error contract instead of two.
+- `asset.splat_count` is now `asset.source_splat_count`, with a
+  `nan_filtered` flag beside it, because it counts the rows in the *source*
+  header and the delivered file usually holds fewer.
+- `SplatTools.Transform` takes its executable from
+  `config :splat_tools, executable:`, so a project-local install is reachable.
+
 ### Added
 
 - `SplatTools.inspect_file/1` — classify a PLY as `:splat`, `:mesh` or

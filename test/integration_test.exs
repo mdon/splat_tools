@@ -79,8 +79,9 @@ defmodule SplatTools.IntegrationTest do
 
       assert {:ok, asset} = SplatTools.prepare(fixture("splat_sh0.ply"), tmp_dir)
 
-      assert asset.splat_count == 4
+      assert asset.source_splat_count == 4
       assert asset.sh_bands == 0
+      assert asset.nan_filtered
       assert File.exists?(asset.sog)
       assert asset.sog_bytes > 0
       assert asset.source_bytes > 0
@@ -159,6 +160,60 @@ defmodule SplatTools.IntegrationTest do
       :skip -> :ok
     end
 
+    # splat-transform refuses to clobber an existing file, so before outputs
+    # were staged through a temporary sibling the second attempt at any job
+    # failed permanently — an Oban retry could never succeed.
+    @tag :integration
+    @tag :tmp_dir
+    test "converting twice to the same path succeeds", %{tmp_dir: tmp_dir} do
+      skip_without_tool()
+
+      output = Path.join(tmp_dir, "repeat.sog")
+
+      assert {:ok, ^output} = Transform.convert(fixture("splat_sh0.ply"), output)
+      assert {:ok, ^output} = Transform.convert(fixture("splat_sh0.ply"), output)
+      assert File.stat!(output).size > 0
+    catch
+      :skip -> :ok
+    end
+
+    # A zero exit status is not proof that this invocation wrote anything: an
+    # argument the tool reads as a flag makes it print something and exit
+    # without touching its input, and a file already sitting at the
+    # destination would be reported as a fresh result.
+    @tag :integration
+    @tag :tmp_dir
+    test "a stale file at the destination is never passed off as new output", %{tmp_dir: tmp_dir} do
+      skip_without_tool()
+
+      output = Path.join(tmp_dir, "stale.sog")
+      File.write!(output, "DATA FROM LAST WEEK")
+
+      assert {:error, _} = Transform.convert("--version", output)
+      assert File.read!(output) == "DATA FROM LAST WEEK"
+    catch
+      :skip -> :ok
+    end
+
+    # A failed conversion must not leave a partial file where the next run
+    # will find it.
+    @tag :integration
+    @tag :tmp_dir
+    test "a failed conversion leaves no output behind", %{tmp_dir: tmp_dir} do
+      skip_without_tool()
+
+      output = Path.join(tmp_dir, "doomed.sog")
+
+      assert {:error, _} =
+               Transform.convert(fixture("splat_sh0.ply"), output,
+                 extra_args: ["--definitely-not-a-flag"]
+               )
+
+      assert File.ls!(tmp_dir) == []
+    catch
+      :skip -> :ok
+    end
+
     @tag :integration
     @tag :tmp_dir
     test "a custom output name is honoured", %{tmp_dir: tmp_dir} do
@@ -168,6 +223,55 @@ defmodule SplatTools.IntegrationTest do
                SplatTools.prepare(fixture("splat_sh0.ply"), tmp_dir, name: "renamed")
 
       assert Path.basename(asset.sog) == "renamed.sog"
+    catch
+      :skip -> :ok
+    end
+
+    # `name: "../../elsewhere"` would otherwise write outside the directory
+    # the caller named.
+    @tag :integration
+    @tag :tmp_dir
+    test "a name that escapes the output directory is refused", %{tmp_dir: tmp_dir} do
+      skip_without_tool()
+
+      for bad <- ["../escaped", "sub/nested", "..", "/absolute"] do
+        assert {:error, %{kind: :bad_option}} =
+                 SplatTools.prepare(fixture("splat_sh0.ply"), Path.join(tmp_dir, "sub"),
+                   name: bad
+                 ),
+               "#{bad} was accepted as a name"
+      end
+    catch
+      :skip -> :ok
+    end
+
+    # These were accepted and silently discarded, so a caller asking for a
+    # tighter trim or a wider lens got the defaults.
+    @tag :integration
+    @tag :tmp_dir
+    test "camera options reach the camera", %{tmp_dir: tmp_dir} do
+      skip_without_tool()
+
+      assert {:ok, default} = SplatTools.prepare(fixture("splat_sh0.ply"), tmp_dir)
+
+      assert {:ok, wide} =
+               SplatTools.prepare(fixture("splat_sh0.ply"), Path.join(tmp_dir, "wide"), fov: 90.0)
+
+      assert default.camera.fov == 50.0
+      assert wide.camera.fov == 90.0
+    catch
+      :skip -> :ok
+    end
+
+    @tag :integration
+    @tag :tmp_dir
+    test "an invalid camera option is refused before conversion runs", %{tmp_dir: tmp_dir} do
+      skip_without_tool()
+
+      assert {:error, %{kind: :bad_option}} =
+               SplatTools.prepare(fixture("splat_sh0.ply"), tmp_dir, percentile: 0.9)
+
+      assert File.ls!(tmp_dir) == []
     catch
       :skip -> :ok
     end

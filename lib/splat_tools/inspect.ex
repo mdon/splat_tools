@@ -27,19 +27,26 @@ defmodule SplatTools.Inspect do
           splat_count: non_neg_integer(),
           sh_bands: 0..3,
           sh_coefficients: non_neg_integer(),
-          bytes_per_splat: pos_integer(),
+          bytes_per_splat: pos_integer() | :variable,
           format: Ply.Header.format(),
           properties: [String.t()],
           has_normals: boolean()
         }
 
-  # The properties every 3DGS exporter writes. Their presence is what
-  # distinguishes a splat from any other point cloud.
+  # The exact properties every 3DGS exporter writes. Matching names rather
+  # than counting prefixes matters: `scale_cat`, `scale_dog`, `scale_eel` is
+  # three properties starting with "scale_" and is not a splat, and admitting
+  # it means the rest of the pipeline decodes nonsense without complaint.
   @required ~w(x y z opacity)
-  @scale_prefix "scale_"
-  @rotation_prefix "rot_"
-  @dc_prefix "f_dc_"
+  @scales ~w(scale_0 scale_1 scale_2)
+  @rotations ~w(rot_0 rot_1 rot_2 rot_3)
+  @dc ~w(f_dc_0 f_dc_1 f_dc_2)
   @rest_prefix "f_rest_"
+
+  # Positions are read back as packed float32. A file storing them as float64
+  # would be chopped into float32 pairs and produce bounds that are wrong
+  # without being obviously wrong, so it is not admitted as a splat.
+  @position_type :float32
 
   @doc """
   Inspects a PLY and reports what it is.
@@ -94,7 +101,7 @@ defmodule SplatTools.Inspect do
     rest_count = count_prefixed(names, @rest_prefix)
 
     info = %{
-      kind: kind(header, names),
+      kind: kind(header, vertex, names),
       splat_count: vertex.count,
       sh_bands: sh_bands(rest_count),
       sh_coefficients: rest_count,
@@ -107,19 +114,23 @@ defmodule SplatTools.Inspect do
     {:ok, info}
   end
 
-  defp kind(header, names) do
+  defp kind(header, vertex, names) do
     cond do
-      splat_properties?(names) -> :splat
+      splat_properties?(vertex, names) -> :splat
       has_faces?(header) -> :mesh
       true -> :point_cloud
     end
   end
 
-  defp splat_properties?(names) do
-    Enum.all?(@required, &(&1 in names)) and
-      count_prefixed(names, @scale_prefix) >= 3 and
-      count_prefixed(names, @rotation_prefix) >= 4 and
-      count_prefixed(names, @dc_prefix) >= 3
+  defp splat_properties?(vertex, names) do
+    Enum.all?(@required ++ @scales ++ @rotations ++ @dc, &(&1 in names)) and
+      float32_positions?(vertex)
+  end
+
+  defp float32_positions?(vertex) do
+    Enum.all?(~w(x y z), fn axis ->
+      match?(%{type: @position_type}, Enum.find(vertex.properties, &(&1.name == axis)))
+    end)
   end
 
   defp has_faces?(header) do
