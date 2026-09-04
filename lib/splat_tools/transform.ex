@@ -142,7 +142,7 @@ defmodule SplatTools.Transform do
   @doc """
   Converts a splat file to another format, chosen by the output extension.
 
-  `.sog` is the web delivery format — roughly 45× smaller than the source PLY
+  `.sog` is the web delivery format — typically 15–20× smaller than the source PLY
   on a real capture, and readable by browser viewers.
 
   The output is staged in a temporary directory beside the destination and

@@ -92,7 +92,9 @@ for it when conversion time hurts, not when file size does.
 
 **Compression ratios below 1 are normal on toy files.** SOG has fixed
 container overhead — `meta.json`, WebP images, a ZIP wrapper — so a four-splat
-test file comes out *larger*. Real captures land around 45×.
+test file comes out *larger*. Real captures with full view-dependent color land
+around 15–20× (the SOG spec's own figure); a capture stripped of that color
+compresses less, since it is where most of the bytes were.
 
 **Previews need a GPU.** `splat-transform` has no CPU rasterisation path;
 without a WebGPU device it reports *"writeImage requires a createDevice
