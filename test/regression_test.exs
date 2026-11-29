@@ -7,7 +7,12 @@ defmodule SplatTools.RegressionTest do
   arbitrary the next time someone is tempted to simplify it.
   """
 
-  use ExUnit.Case, async: true
+  # Not async: many tests here point the global `:executable` setting at a fake
+  # converter, and a test in another module that ran the tool meanwhile got the
+  # fake instead (an occasional failure in TransformTest).
+  use ExUnit.Case, async: false
+
+  import SplatTools.TestLock, only: [lock: 1, unlock: 1, lockable?: 1]
 
   alias SplatTools.{Camera, Inspect, Transform}
 
@@ -412,7 +417,8 @@ defmodule SplatTools.RegressionTest do
         # Anything left immutable would make rm_rf fail silently.
         System.cmd("sh", [
           "-c",
-          "find #{dir} -flags +uchg -exec chflags nouchg {} + 2>/dev/null; true"
+          "find #{dir} -flags +uchg -exec chflags nouchg {} + 2>/dev/null; " <>
+            "chattr -R -i #{dir} 2>/dev/null; true"
         ])
 
         File.rm_rf!(dir)
@@ -428,6 +434,7 @@ defmodule SplatTools.RegressionTest do
     # name: its original sat in staging's backup folder and the rm_rf
     # destroyed it. A failed conversion that silently REMOVED a pre-existing
     # destination file.
+    @tag :immutable_file
     test "a failed forward rename does not destroy the file's original", %{dir: dir} do
       File.write!(Path.join(dir, "meta.json"), "META-ORIGINAL")
       File.write!(Path.join(dir, "side.webp"), "SIDE-ORIGINAL")
@@ -442,7 +449,7 @@ defmodule SplatTools.RegressionTest do
       staging_dir=$(dirname "$last")
       echo new-meta > "$last"
       echo new-side > "$staging_dir/side.webp"
-      chflags uchg "$staging_dir/side.webp"
+      chflags uchg "$staging_dir/side.webp" 2>/dev/null || chattr +i "$staging_dir/side.webp"
       exit 0
       """)
 
@@ -463,6 +470,7 @@ defmodule SplatTools.RegressionTest do
     # File.exists? follows symlinks, so a dangling link at a destination name
     # was "absent" — never stashed, unrestorable. stash and undo now rename
     # unconditionally, which operates on the link itself.
+    @tag :immutable_file
     test "a dangling symlink at the destination survives a rollback", %{dir: dir} do
       # Role assignment matters, and the first version of this test got it
       # backwards: APFS lists side.webp before meta.json, so making the SIDE
@@ -483,7 +491,7 @@ defmodule SplatTools.RegressionTest do
       staging_dir=$(dirname "$last")
       echo new-meta > "$last"
       echo new-side > "$staging_dir/side.webp"
-      chflags uchg "$last"
+      chflags uchg "$last" 2>/dev/null || chattr +i "$last"
       exit 0
       """)
 
@@ -740,6 +748,7 @@ defmodule SplatTools.RegressionTest do
     # new files back into staging then loses the *old* ones with it, so a
     # partially-updated asset became a missing file.
     @tag :tmp_dir
+    @tag :immutable_file
     test "a promotion that fails part way restores what was there", %{tmp_dir: tmp_dir} do
       unless lockable?(tmp_dir), do: raise("cannot lock files on this filesystem")
 
@@ -858,39 +867,5 @@ defmodule SplatTools.RegressionTest do
     |> File.ls!()
     |> Enum.reject(&String.starts_with?(&1, "."))
     |> Map.new(&{&1, File.read!(Path.join(dir, &1))})
-  end
-
-  # macOS `chflags uchg` / Linux `chattr +i` make a file unrenameable while
-  # still reporting as an ordinary file to lstat — which is exactly the shape
-  # that slips past the pre-flight and fails mid-batch.
-  defp lockable?(dir) do
-    probe = Path.join(dir, ".lock-probe")
-    File.write!(probe, "x")
-    result = lock(probe) == :ok
-    unlock(probe)
-    File.rm(probe)
-    result
-  end
-
-  defp lock(path), do: flag(path, ["uchg", path], ["+i", path])
-  defp unlock(path), do: flag(path, ["nouchg", path], ["-i", path])
-
-  defp flag(_path, chflags_args, chattr_args) do
-    cond do
-      System.find_executable("chflags") ->
-        case System.cmd("chflags", chflags_args, stderr_to_stdout: true) do
-          {_, 0} -> :ok
-          _ -> :error
-        end
-
-      System.find_executable("chattr") ->
-        case System.cmd("chattr", chattr_args, stderr_to_stdout: true) do
-          {_, 0} -> :ok
-          _ -> :error
-        end
-
-      true ->
-        :error
-    end
   end
 end
