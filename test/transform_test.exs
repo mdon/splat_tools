@@ -133,6 +133,24 @@ defmodule SplatTools.TransformTest do
       assert Transform.extract_json(output) == %{"numGaussians" => 4}
     end
 
+    # Elixir's JSON raised SystemLimitError on an integer of ~1.3 million
+    # digits, escaping extract_json's `term() | nil`; Jason refused over 1024.
+    test "a candidate with an integer over 1024 digits is skipped, not raised" do
+      huge = ~s({"n": ) <> String.duplicate("9", 1_300_000) <> "}"
+      assert Transform.extract_json("banner\n" <> huge <> "\ndone") == nil
+
+      output =
+        ~s(banner\n{"n": ) <> String.duplicate("9", 1025) <> ~s(}\n{"numGaussians": 4}\ndone)
+
+      assert Transform.extract_json(output) == %{"numGaussians" => 4}
+
+      at_limit = String.duplicate("9", 1024)
+
+      assert Transform.extract_json(~s({"n": #{at_limit}})) == %{
+               "n" => String.to_integer(at_limit)
+             }
+    end
+
     test "handles nested objects" do
       output = ~s(banner\n{"a": {"b": {"c": 1}}}\ntrailing)
       assert Transform.extract_json(output) == %{"a" => %{"b" => %{"c" => 1}}}

@@ -673,11 +673,35 @@ defmodule SplatTools.Transform do
       # returning nil there loses a value that was present and affordable.
       decode_within_budget(rest, output, budget)
     else
-      case output |> binary_part(start, length) |> JSON.decode() do
+      case output |> binary_part(start, length) |> decode_candidate() do
         {:ok, decoded} -> decoded
-        {:error, _} -> decode_within_budget(rest, output, budget - length)
+        :error -> decode_within_budget(rest, output, budget - length)
       end
     end
+  end
+
+  # Jason, the decoder before Elixir's JSON, refused integers over 1024
+  # digits. Elixir's JSON has no limit, and one of about 1.3 million digits
+  # raises SystemLimitError, which escaped this function's `term() | nil`
+  # contract. The limit is kept: such a candidate is simply not the payload.
+  @max_integer_digits 1024
+
+  # decode/3 rather than decode/1 to check each integer before conversion. It
+  # returns trailing bytes instead of failing on them; a candidate is a
+  # balanced span, so anything left over means it was not one JSON value.
+  defp decode_candidate(candidate) do
+    case JSON.decode(candidate, nil, integer: &bounded_integer/1) do
+      {decoded, nil, ""} -> {:ok, decoded}
+      _error_or_trailing_bytes -> :error
+    end
+  catch
+    :splat_tools_integer_too_long -> :error
+  end
+
+  defp bounded_integer(text) do
+    digits = byte_size(text) - if(String.starts_with?(text, "-"), do: 1, else: 0)
+    if digits > @max_integer_digits, do: throw(:splat_tools_integer_too_long)
+    String.to_integer(text)
   end
 
   # One left-to-right pass with a stack of open brackets, rather than a fresh
