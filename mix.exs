@@ -70,7 +70,6 @@ defmodule SplatTools.MixProject do
   defp deps do
     [
       ply_dep(),
-      {:jason, "~> 1.4"},
       {:ex_doc, "~> 0.34", only: :dev, runtime: false},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false}

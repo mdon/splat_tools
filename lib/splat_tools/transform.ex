@@ -673,7 +673,7 @@ defmodule SplatTools.Transform do
       # returning nil there loses a value that was present and affordable.
       decode_within_budget(rest, output, budget)
     else
-      case output |> binary_part(start, length) |> Jason.decode() do
+      case output |> binary_part(start, length) |> JSON.decode() do
         {:ok, decoded} -> decoded
         {:error, _} -> decode_within_budget(rest, output, budget - length)
       end
